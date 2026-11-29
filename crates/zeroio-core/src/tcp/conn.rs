@@ -504,7 +504,10 @@ impl TcpConn {
     }
 
     pub fn recv(&mut self, dst: &mut [u8]) -> usize {
-        self.rx.read_into(dst)
+        let before = self.scaled_rx_window();
+        let count = self.rx.read_into(dst);
+        self.on_read_window(before);
+        count
     }
 
     /// Borrow up to two contiguous slices of unread inbound payload without copying.
@@ -514,7 +517,16 @@ impl TcpConn {
 
     /// Advance the receive cursor after inspecting bytes returned by [`TcpConn::peek_rx`].
     pub fn consume_rx(&mut self, n: usize) -> usize {
-        self.rx.consume(n)
+        let before = self.scaled_rx_window();
+        let count = self.rx.consume(n);
+        self.on_read_window(before);
+        count
+    }
+
+    fn on_read_window(&mut self, previous: u16) {
+        if previous == 0 && self.scaled_rx_window() != 0 {
+            self.ack_now = true;
+        }
     }
 
     pub fn close(&mut self) {

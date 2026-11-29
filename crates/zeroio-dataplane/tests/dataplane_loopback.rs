@@ -187,3 +187,49 @@ fn loopback_udp_send_receive_and_sleep_budget() {
     let idle_sleep = a.next_sleep_duration(now, Duration::from_millis(5));
     assert_eq!(idle_sleep, Duration::from_millis(5));
 }
+
+#[test]
+fn oversized_and_ring_full_udp_do_not_exhaust_umem() {
+    use zeroio_dataplane::TxSubmitError;
+
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let local = SocketAddr::new(ip_a, 5300);
+    let peer = SocketAddr::new(ip_b, 5300);
+    let mac = [2, 0, 0, 0, 0, 2];
+    let umem = UmemConfig {
+        tx_ring_size: 1,
+        ..UmemConfig::default()
+    };
+    let config = QueueConfig::new(
+        0,
+        [2, 0, 0, 0, 0, 1],
+        vec![ip_a],
+        SynCookieKey::from_seed([1; 16]),
+    );
+    let mut queue = QueueReactor::new(LoopbackXskDevice::new(0, umem, XskBindMode::Copy), config);
+    let now = TransportInstant::ZERO;
+    let baseline = queue.device().free_tx_frames();
+    for _ in 0..baseline + 1 {
+        assert_eq!(
+            queue.send_udp(local, peer, Some(mac), None, &[0; 4096], now),
+            Err(TxSubmitError::FrameTooLarge)
+        );
+    }
+    assert_eq!(queue.device().free_tx_frames(), baseline);
+
+    assert_eq!(
+        queue.send_udp(local, peer, Some(mac), None, b"in flight", now),
+        Ok(9)
+    );
+    for _ in 0..baseline + 1 {
+        assert_eq!(
+            queue.send_udp(local, peer, Some(mac), None, b"blocked", now),
+            Err(TxSubmitError::RingFull)
+        );
+    }
+    assert_eq!(queue.device().free_tx_frames(), baseline - 1);
+    assert!(queue.device_mut().pop_tx_packet().is_some());
+    assert_eq!(queue.poll_once(now).reclaimed_completions, 1);
+    assert_eq!(queue.device().free_tx_frames(), baseline);
+}

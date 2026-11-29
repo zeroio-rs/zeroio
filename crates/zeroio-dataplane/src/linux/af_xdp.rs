@@ -5,14 +5,17 @@ use crate::XskBindMode;
 use crate::device::{TxSubmitError, XskDevice};
 use crate::linux::DataplaneError;
 use crate::umem::{UmemConfig, UmemFrameToken};
-use std::collections::VecDeque;
+use std::cell::RefCell;
 use std::ffi::CString;
+use std::fmt;
 use std::io;
 use std::mem::{self, MaybeUninit};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::slice;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Configuration for opening an [`AfXdpDevice`] bound to a specific interface and NIC queue.
@@ -232,18 +235,181 @@ impl XdpRing {
     }
 }
 
-/// Linux `AF_XDP` queue-bound socket owning UMEM + 4 mapped rings (`Fill`, `RX`, `TX`, `Completion`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameOwner {
+    Free,
+    Fill,
+    Rx { addr: u64, len: u32 },
+    Tx,
+    Pool,
+    InFlight,
+}
+
+struct SharedUmem {
+    region: MmapRegion,
+    config: UmemConfig,
+    // Only destruction of a pool and the next refill touch this handoff. The
+    // normal packet loop and frame drops use the thread-local pool directly.
+    abandoned: AtomicBool,
+    released: Mutex<Vec<u64>>,
+}
+
+// SAFETY: the mapping is exposed only through a queue's checked owner table or
+// through exclusive frame loans from one thread-local pool. No shared owner
+// may read or write a frame while it is assigned to the kernel or another loan.
+unsafe impl Sync for SharedUmem {}
+
+struct TxPoolInner {
+    umem: Arc<SharedUmem>,
+    available: RefCell<Vec<u64>>,
+}
+
+impl Drop for TxPoolInner {
+    fn drop(&mut self) {
+        let available = self.available.get_mut();
+        if !available.is_empty() {
+            self.umem
+                .released
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .append(available);
+            self.umem.abandoned.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Thread-local TX frame pool for producers that write packets into UMEM before
+/// the queue is ready to submit them. Clones share the same reserved slots.
+#[derive(Clone)]
+pub struct AfXdpTxPool(Rc<TxPoolInner>);
+
+impl AfXdpTxPool {
+    /// Borrow an exclusive slot of `len` bytes. Returns `None` if the pool is
+    /// empty or the requested wire length exceeds the UMEM frame capacity.
+    pub fn allocate(&self, len: usize) -> Option<AfXdpTxFrame> {
+        if len > self.0.umem.config.max_payload_bytes() {
+            return None;
+        }
+        let addr = self.0.available.borrow_mut().pop()?;
+        Some(AfXdpTxFrame {
+            pool: self.clone(),
+            addr: Some(addr),
+            len,
+        })
+    }
+}
+
+/// Exclusive ownership of a not-yet-submitted UMEM frame. Dropping it returns
+/// the frame to its pool; submitting it transfers ownership to the TX ring.
+pub struct AfXdpTxFrame {
+    pool: AfXdpTxPool,
+    addr: Option<u64>,
+    len: usize,
+}
+
+impl AfXdpTxFrame {
+    /// Borrow the current wire bytes. A submitted frame exposes no bytes.
+    pub fn bytes(&self) -> &[u8] {
+        let Some(base) = self.addr else { return &[] };
+        let umem = &self.pool.0.umem;
+        let start = base as usize + umem.config.headroom as usize;
+        // SAFETY: `addr` is present only while this frame owns the slot, and
+        // `len` never exceeds the space remaining in that slot.
+        unsafe { slice::from_raw_parts(umem.region.as_ptr().add(start), self.len) }
+    }
+
+    /// Borrow the current wire bytes for in-place serialization or rewriting.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        let Some(base) = self.addr else {
+            return &mut [];
+        };
+        let umem = &self.pool.0.umem;
+        let start = base as usize + umem.config.headroom as usize;
+        // SAFETY: the frame owns this slot and `&mut self` prevents concurrent
+        // borrows. The requested length fits inside the slot.
+        unsafe { slice::from_raw_parts_mut(umem.region.as_ptr().add(start), self.len) }
+    }
+
+    /// Change the wire length within the same slot without copying bytes.
+    pub fn resize(&mut self, len: usize) -> bool {
+        if self.addr.is_none() || len > self.pool.0.umem.config.max_payload_bytes() {
+            return false;
+        }
+        self.len = len;
+        true
+    }
+}
+
+impl Drop for AfXdpTxFrame {
+    fn drop(&mut self) {
+        if let Some(addr) = self.addr.take() {
+            self.pool.0.available.borrow_mut().push(addr);
+        }
+    }
+}
+
+/// AF_XDP socket statistics reported by Linux `XDP_STATISTICS`.
+#[derive(Clone, Copy)]
+pub struct AfXdpStatistics(libc::xdp_statistics);
+
+impl AfXdpStatistics {
+    /// Receive packets dropped by the socket.
+    pub fn rx_dropped(self) -> u64 {
+        self.0.rx_dropped
+    }
+    /// Receive descriptors rejected by the socket.
+    pub fn rx_invalid_descs(self) -> u64 {
+        self.0.rx_invalid_descs
+    }
+    /// Transmit descriptors rejected by the socket.
+    pub fn tx_invalid_descs(self) -> u64 {
+        self.0.tx_invalid_descs
+    }
+    /// Receive attempts that found the RX ring full.
+    pub fn rx_ring_full(self) -> u64 {
+        self.0.rx_ring_full
+    }
+    /// Receive attempts that found no Fill descriptor.
+    pub fn rx_fill_ring_empty_descs(self) -> u64 {
+        self.0.rx_fill_ring_empty_descs
+    }
+    /// Transmit attempts that found no TX descriptor ready.
+    pub fn tx_ring_empty_descs(self) -> u64 {
+        self.0.tx_ring_empty_descs
+    }
+}
+
+/// Linux `AF_XDP` queue-bound socket owning UMEM and the Fill, RX, TX, and Completion rings.
 pub struct AfXdpDevice {
     fd: OwnedFd,
     queue_id: u32,
     bind_mode: XskBindMode,
+    need_wakeup: bool,
     umem_cfg: UmemConfig,
-    umem_region: MmapRegion,
-    free_frames: VecDeque<u64>,
+    umem: Arc<SharedUmem>,
+    owners: Box<[FrameOwner]>,
+    free_frames: Vec<u64>,
+    initial_fill_count: usize,
+    tx_outstanding: usize,
     fill_ring: XdpRing,
     rx_ring: XdpRing,
     tx_ring: XdpRing,
     comp_ring: XdpRing,
+}
+
+impl AsFd for AfXdpDevice {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl fmt::Debug for AfXdpDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AfXdpDevice")
+            .field("queue_id", &self.queue_id)
+            .field("bind_mode", &self.bind_mode)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AfXdpDevice {
@@ -256,7 +422,7 @@ impl AfXdpDevice {
         let ifindex = interface_index(&config.interface)?;
 
         // SAFETY: Creating an `AF_XDP` raw datagram socket via kernel syscall.
-        let raw_fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW, 0) };
+        let raw_fd = unsafe { libc::socket(libc::AF_XDP, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
         if raw_fd < 0 {
             return Err(io::Error::last_os_error().into());
         }
@@ -328,38 +494,251 @@ impl AfXdpDevice {
             config.need_wakeup,
         )?;
 
-        let mut free_frames = VecDeque::with_capacity(config.umem.frame_count as usize);
+        let mut free_frames = Vec::with_capacity(config.umem.frame_count as usize);
         let fill_target = (config.umem.frame_count / 2).min(config.umem.fill_ring_size);
         let fsize = u64::from(config.umem.frame_size);
+        let mut owners =
+            vec![FrameOwner::Free; config.umem.frame_count as usize].into_boxed_slice();
 
         let avail = fill_ring.producer_free(fill_target).min(fill_target);
         for i in 0..avail {
+            owners[i as usize] = FrameOwner::Fill;
             fill_ring.write_u64(fill_ring.cached_prod.wrapping_add(i), u64::from(i) * fsize);
         }
         fill_ring.cached_prod = fill_ring.cached_prod.wrapping_add(avail);
         fill_ring.publish_producer(fill_ring.cached_prod);
 
-        for i in avail..config.umem.frame_count {
-            free_frames.push_back(u64::from(i) * fsize);
+        for i in (avail..config.umem.frame_count).rev() {
+            free_frames.push(u64::from(i) * fsize);
         }
 
-        Ok(Self {
+        let device = Self {
             fd,
             queue_id: config.queue_id,
             bind_mode,
+            need_wakeup: config.need_wakeup,
             umem_cfg: config.umem,
-            umem_region,
+            umem: Arc::new(SharedUmem {
+                region: umem_region,
+                config: config.umem,
+                released: Mutex::new(Vec::new()),
+                abandoned: AtomicBool::new(false),
+            }),
+            owners,
             free_frames,
+            initial_fill_count: avail as usize,
+            tx_outstanding: 0,
             fill_ring,
             rx_ring,
             tx_ring,
             comp_ring,
-        })
+        };
+        device.wake_rx()?;
+        Ok(device)
     }
 
-    fn base_addr(&self, addr: u64) -> u64 {
-        let fsize = u64::from(self.umem_cfg.frame_size);
-        (addr / fsize) * fsize
+    fn frame_index(&self, addr: u64) -> usize {
+        (addr / u64::from(self.umem_cfg.frame_size)) as usize
+    }
+
+    fn owned_by(&self, addr: u64, owner: FrameOwner) -> Option<usize> {
+        if addr >= self.umem.region.len as u64 {
+            return None;
+        }
+        let slot = self.frame_index(addr);
+        (self.owners[slot] == owner).then_some(slot)
+    }
+
+    fn base_addr(&self, slot: usize) -> u64 {
+        slot as u64 * u64::from(self.umem_cfg.frame_size)
+    }
+
+    fn take_free(&mut self, owner: FrameOwner) -> Option<u64> {
+        let addr = self.free_frames.pop()?;
+        let slot = self.frame_index(addr);
+        self.owners[slot] = owner;
+        Some(addr)
+    }
+
+    fn release_slot(&mut self, slot: usize) {
+        self.owners[slot] = FrameOwner::Free;
+        self.free_frames.push(self.base_addr(slot));
+    }
+
+    fn reclaim_abandoned_pool(&mut self) {
+        if self.umem.abandoned.load(Ordering::Acquire) {
+            self.umem.abandoned.store(false, Ordering::Relaxed);
+            let mut returned = self.umem.released.lock().unwrap_or_else(|e| e.into_inner());
+            for addr in returned.drain(..) {
+                let slot = self.frame_index(addr);
+                self.owners[slot] = FrameOwner::Free;
+                self.free_frames.push(addr);
+            }
+        }
+    }
+
+    /// Number of frames immediately available outside of the Fill ring and TX pools.
+    pub fn free_frames_len(&self) -> usize {
+        self.free_frames.len()
+    }
+
+    /// Check whether the RX ring has any unread descriptors. An empty batch
+    /// alone is not sufficient if its descriptors were rejected.
+    pub fn rx_ring_empty(&mut self) -> bool {
+        self.rx_ring.consumer_avail(1) == 0
+    }
+
+    /// Number of descriptors used to prime the Fill ring during initial bind.
+    pub fn initial_fill_count(&self) -> usize {
+        self.initial_fill_count
+    }
+
+    /// Read statistics reported by the bound XSK socket.
+    pub fn statistics(&self) -> io::Result<AfXdpStatistics> {
+        get_sockopt(self.fd.as_raw_fd(), libc::XDP_STATISTICS).map(AfXdpStatistics)
+    }
+
+    /// Create an empty producer pool associated with this queue's UMEM.
+    pub fn tx_pool(&self) -> AfXdpTxPool {
+        AfXdpTxPool(Rc::new(TxPoolInner {
+            umem: Arc::clone(&self.umem),
+            available: RefCell::new(Vec::with_capacity(self.umem_cfg.frame_count as usize)),
+        }))
+    }
+
+    /// Adjust the number of available (not loaned) slots in this producer pool.
+    /// An unrelated queue's pool is not modified.
+    pub fn refill_tx_pool(&mut self, pool: &AfXdpTxPool, target: usize) {
+        if !Arc::ptr_eq(&self.umem, &pool.0.umem) {
+            return;
+        }
+        self.reclaim_abandoned_pool();
+        let mut available = pool.0.available.borrow_mut();
+        while available.len() > target {
+            if let Some(addr) = available.pop() {
+                self.release_slot(self.frame_index(addr));
+            }
+        }
+        while available.len() < target {
+            let Some(addr) = self.take_free(FrameOwner::Pool) else {
+                break;
+            };
+            available.push(addr);
+        }
+    }
+
+    /// Submit a producer frame. An error leaves the frame available for retry.
+    pub fn try_submit_owned(&mut self, frame: &mut AfXdpTxFrame) -> Result<(), TxSubmitError> {
+        if !Arc::ptr_eq(&self.umem, &frame.pool.0.umem) {
+            return Err(TxSubmitError::InvalidFrame);
+        }
+        let addr = frame.addr.ok_or(TxSubmitError::InvalidFrame)?;
+        let slot = self.frame_index(addr);
+        self.submit_slot(slot, frame.len as u32)?;
+        frame.addr = None;
+        Ok(())
+    }
+
+    fn submit_slot(&mut self, slot: usize, len: u32) -> Result<(), TxSubmitError> {
+        if len as usize > self.umem_cfg.max_payload_bytes() {
+            return Err(TxSubmitError::FrameTooLarge);
+        }
+        if self.tx_ring.producer_free(1) == 0 {
+            return Err(TxSubmitError::RingFull);
+        }
+        let addr = self.base_addr(slot) + u64::from(self.umem_cfg.headroom);
+        let prod = self.tx_ring.cached_prod;
+        self.tx_ring.write_desc(
+            prod,
+            libc::xdp_desc {
+                addr,
+                len,
+                options: 0,
+            },
+        );
+        self.owners[slot] = FrameOwner::InFlight;
+        self.tx_outstanding += 1;
+        self.tx_ring.cached_prod = prod.wrapping_add(1);
+        self.tx_ring.publish_producer(self.tx_ring.cached_prod);
+        Ok(())
+    }
+
+    /// Return received slots to the Fill ring with one producer-index update.
+    /// Call [`Self::wake_rx`] after refilling in a polling worker.
+    pub fn recycle_rx_batch(&mut self, tokens: &[UmemFrameToken]) -> usize {
+        let max = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+        let limit = self.fill_ring.producer_free(max);
+        let prod = self.fill_ring.cached_prod;
+        let mut supplied = 0;
+        for token in tokens {
+            let owner = FrameOwner::Rx {
+                addr: token.addr,
+                len: token.len,
+            };
+            if token.queue != self.queue_id {
+                continue;
+            }
+            let Some(slot) = self.owned_by(token.addr, owner) else {
+                continue;
+            };
+            if supplied < limit {
+                self.owners[slot] = FrameOwner::Fill;
+                self.fill_ring
+                    .write_u64(prod.wrapping_add(supplied), self.base_addr(slot));
+                supplied += 1;
+            } else {
+                self.release_slot(slot);
+            }
+        }
+        if supplied != 0 {
+            self.fill_ring.cached_prod = prod.wrapping_add(supplied);
+            self.fill_ring.publish_producer(self.fill_ring.cached_prod);
+        }
+        supplied as usize
+    }
+
+    /// Replenish the Fill ring from spare local slots after RX starvation.
+    /// Call [`Self::wake_rx`] after refilling in a polling worker.
+    pub fn replenish_fill(&mut self, max: usize) -> usize {
+        self.reclaim_abandoned_pool();
+        let limit = max.min(self.free_frames.len());
+        let max = u32::try_from(limit).unwrap_or(u32::MAX);
+        let supplied = self.fill_ring.producer_free(max).min(max);
+        let prod = self.fill_ring.cached_prod;
+        for offset in 0..supplied {
+            if let Some(addr) = self.take_free(FrameOwner::Fill) {
+                self.fill_ring.write_u64(prod.wrapping_add(offset), addr);
+            }
+        }
+        if supplied != 0 {
+            self.fill_ring.cached_prod = prod.wrapping_add(supplied);
+            self.fill_ring.publish_producer(self.fill_ring.cached_prod);
+        }
+        supplied as usize
+    }
+
+    /// Wake a driver whose RX path went idle while waiting for Fill descriptors.
+    pub fn wake_rx(&self) -> io::Result<()> {
+        if self.fill_ring.needs_wakeup() {
+            self.poll_rx(0)?;
+        }
+        Ok(())
+    }
+
+    fn poll_rx(&self, timeout_ms: i32) -> io::Result<()> {
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a writable pollfd for the socket owned by self.
+        if unsafe { libc::poll(&mut pfd, 1, timeout_ms) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -383,33 +762,59 @@ impl XskDevice for AfXdpDevice {
             return 0;
         }
         let cons = self.rx_ring.cached_cons;
+        let before = out.len();
         for i in 0..avail {
             let desc = self.rx_ring.read_desc(cons.wrapping_add(i));
-            out.push(UmemFrameToken {
-                queue: self.queue_id,
-                addr: desc.addr,
-                len: desc.len,
-            });
+            if let Some(slot) = self.owned_by(desc.addr, FrameOwner::Fill) {
+                let offset = desc.addr - self.base_addr(slot);
+                if desc.options == 0
+                    && offset + u64::from(desc.len) <= u64::from(self.umem_cfg.frame_size)
+                {
+                    self.owners[slot] = FrameOwner::Rx {
+                        addr: desc.addr,
+                        len: desc.len,
+                    };
+                    out.push(UmemFrameToken {
+                        queue: self.queue_id,
+                        addr: desc.addr,
+                        len: desc.len,
+                    });
+                } else {
+                    self.release_slot(slot);
+                }
+            }
         }
         self.rx_ring.cached_cons = cons.wrapping_add(avail);
         self.rx_ring.publish_consumer(self.rx_ring.cached_cons);
-        avail as usize
+        out.len() - before
     }
 
     fn frame_data(&self, token: UmemFrameToken) -> Option<&[u8]> {
-        let start = usize::try_from(token.addr).ok()?;
-        let len = token.len as usize;
-        let end = start.checked_add(len)?;
-        if end > self.umem_region.len {
+        if token.queue != self.queue_id {
             return None;
         }
-        // SAFETY: `[start..end)` is bounds-checked inside `self.umem_region` and not concurrently
-        // mutated once delivered on RX ring until recycled back onto Fill ring.
-        Some(unsafe { slice::from_raw_parts(self.umem_region.as_ptr().add(start), len) })
+        self.owned_by(
+            token.addr,
+            FrameOwner::Rx {
+                addr: token.addr,
+                len: token.len,
+            },
+        )?;
+        // SAFETY: the exact checked descriptor is in userspace RX ownership, and
+        // `&self` rules out recycling while the borrowed slice is live.
+        Some(unsafe {
+            slice::from_raw_parts(
+                self.umem.region.as_ptr().add(token.addr as usize),
+                token.len as usize,
+            )
+        })
     }
 
     fn alloc_tx_frame(&mut self) -> Option<UmemFrameToken> {
-        let addr = self.free_frames.pop_front()?;
+        if self.free_frames.is_empty() {
+            self.reclaim_abandoned_pool();
+        }
+        let addr = self.take_free(FrameOwner::Tx)?;
         Some(UmemFrameToken {
             queue: self.queue_id,
             addr,
@@ -418,40 +823,41 @@ impl XskDevice for AfXdpDevice {
     }
 
     fn frame_buf_mut(&mut self, addr: u64) -> Option<&mut [u8]> {
-        let base = usize::try_from(self.base_addr(addr)).ok()?;
-        let start = base.checked_add(self.umem_cfg.headroom as usize)?;
+        let slot = self.owned_by(addr, FrameOwner::Tx)?;
+        let start = self.base_addr(slot) as usize + self.umem_cfg.headroom as usize;
         let cap = self.umem_cfg.max_payload_bytes();
-        let end = start.checked_add(cap)?;
-        if end > self.umem_region.len {
-            return None;
-        }
-        // SAFETY: `base` was removed from `free_frames` so only userspace owns `[start..end)`.
-        Some(unsafe { slice::from_raw_parts_mut(self.umem_region.as_ptr().add(start), cap) })
+        // SAFETY: the slot is reserved for this direct TX path, not in the pool
+        // or held by the kernel. The exclusive queue borrow covers the slice.
+        Some(unsafe { slice::from_raw_parts_mut(self.umem.region.as_ptr().add(start), cap) })
     }
 
     fn submit_tx(&mut self, token: UmemFrameToken) -> Result<(), TxSubmitError> {
-        if token.len as usize > self.umem_cfg.max_payload_bytes() {
-            return Err(TxSubmitError::FrameTooLarge);
+        if token.queue != self.queue_id {
+            return Err(TxSubmitError::InvalidFrame);
         }
-        if self.tx_ring.producer_free(1) == 0 {
-            return Err(TxSubmitError::RingFull);
+        let slot = self
+            .owned_by(token.addr, FrameOwner::Tx)
+            .ok_or(TxSubmitError::InvalidFrame)?;
+        self.submit_slot(slot, token.len)
+    }
+
+    fn release_tx_frame(&mut self, token: UmemFrameToken) {
+        if token.queue == self.queue_id
+            && let Some(slot) = self.owned_by(token.addr, FrameOwner::Tx)
+        {
+            self.release_slot(slot);
         }
-        let data_addr = self.base_addr(token.addr) + u64::from(self.umem_cfg.headroom);
-        let desc = libc::xdp_desc {
-            addr: data_addr,
-            len: token.len,
-            options: 0,
-        };
-        let prod = self.tx_ring.cached_prod;
-        self.tx_ring.write_desc(prod, desc);
-        self.tx_ring.cached_prod = prod.wrapping_add(1);
-        self.tx_ring.publish_producer(self.tx_ring.cached_prod);
-        Ok(())
     }
 
     fn kick_tx(&mut self) -> Result<(), TxSubmitError> {
-        if self.tx_ring.needs_wakeup() {
-            // SAFETY: Waking up kernel TX NAPI processing via `sendto(MSG_DONTWAIT)` on `AF_XDP` fd.
+        // Copy drivers can leave queued frames unserviced despite a cleared
+        // wakeup flag. Retry when any previously submitted TX remains in flight.
+        if self.tx_outstanding != 0
+            && (self.bind_mode == XskBindMode::Copy
+                || !self.need_wakeup
+                || self.tx_ring.needs_wakeup())
+        {
+            // SAFETY: an empty nonblocking sendto wakes processing of the XSK TX ring.
             let rc = unsafe {
                 libc::sendto(
                     self.fd.as_raw_fd(),
@@ -463,9 +869,8 @@ impl XskDevice for AfXdpDevice {
                 )
             };
             if rc < 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::ENOBUFS | libc::EAGAIN | libc::EBUSY) => return Ok(()),
+                match io::Error::last_os_error().raw_os_error() {
+                    Some(libc::ENOBUFS | libc::EAGAIN | libc::EBUSY | libc::EINTR) => {}
                     Some(code) => return Err(TxSubmitError::DeviceError(code)),
                     None => return Err(TxSubmitError::DeviceError(libc::EIO)),
                 }
@@ -475,26 +880,13 @@ impl XskDevice for AfXdpDevice {
     }
 
     fn recycle_rx(&mut self, token: UmemFrameToken) {
-        let base = self.base_addr(token.addr);
-        if self.fill_ring.producer_free(1) == 0 {
-            self.free_frames.push_back(base);
-            return;
-        }
-        let prod = self.fill_ring.cached_prod;
-        self.fill_ring.write_u64(prod, base);
-        self.fill_ring.cached_prod = prod.wrapping_add(1);
-        self.fill_ring.publish_producer(self.fill_ring.cached_prod);
-        if self.fill_ring.needs_wakeup() {
-            // SAFETY: Nudge kernel RX fill ring when `XDP_RING_NEED_WAKEUP` is set.
-            unsafe {
-                let mut pfd = libc::pollfd {
-                    fd: self.fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let _ = libc::poll(&mut pfd, 1, 0);
-            }
-        }
+        self.recycle_rx_batch(&[token]);
+    }
+
+    fn recycle_rx_frames(&mut self, tokens: &[UmemFrameToken]) -> io::Result<()> {
+        self.recycle_rx_batch(tokens);
+        self.replenish_fill(tokens.len());
+        self.wake_rx()
     }
 
     fn reclaim_completions(&mut self, max: usize) -> usize {
@@ -504,26 +896,23 @@ impl XskDevice for AfXdpDevice {
             return 0;
         }
         let cons = self.comp_ring.cached_cons;
+        let mut completed = 0;
         for i in 0..avail {
             let addr = self.comp_ring.read_u64(cons.wrapping_add(i));
-            self.free_frames.push_back(self.base_addr(addr));
+            if let Some(slot) = self.owned_by(addr, FrameOwner::InFlight) {
+                self.release_slot(slot);
+                completed += 1;
+            }
         }
+        self.tx_outstanding -= completed;
         self.comp_ring.cached_cons = cons.wrapping_add(avail);
         self.comp_ring.publish_consumer(self.comp_ring.cached_cons);
-        avail as usize
+        completed
     }
 
     fn poll_wait(&mut self, timeout: Duration) {
         let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: `pfd` points to stack-allocated `pollfd` polling readable events on `self.fd`.
-        unsafe {
-            let mut pfd = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let _ = libc::poll(&mut pfd, 1, timeout_ms);
-        }
+        let _ = self.poll_rx(timeout_ms);
     }
 }
 
@@ -557,23 +946,30 @@ fn set_sockopt<T>(fd: RawFd, optname: libc::c_int, val: &T) -> io::Result<()> {
 }
 
 fn get_mmap_offsets(fd: RawFd) -> io::Result<libc::xdp_mmap_offsets> {
-    let mut offsets = MaybeUninit::<libc::xdp_mmap_offsets>::zeroed();
-    let mut len = mem::size_of::<libc::xdp_mmap_offsets>() as libc::socklen_t;
-    // SAFETY: `offsets` provides `len` writable bytes for `getsockopt(SOL_XDP, XDP_MMAP_OFFSETS)`.
+    get_sockopt(fd, libc::XDP_MMAP_OFFSETS)
+}
+
+// These kernel structs contain only integers or nested integer structs, and
+// short legacy responses (XDP_STATISTICS v1) leave the zero-filled tail intact.
+fn get_sockopt<T: Copy>(fd: RawFd, optname: libc::c_int) -> io::Result<T> {
+    let mut value = MaybeUninit::<T>::zeroed();
+    let mut len = mem::size_of::<T>() as libc::socklen_t;
+    // SAFETY: `value` owns `len` writable bytes of storage for the socket option.
     let rc = unsafe {
         libc::getsockopt(
             fd,
             libc::SOL_XDP,
-            libc::XDP_MMAP_OFFSETS,
-            offsets.as_mut_ptr().cast::<libc::c_void>(),
+            optname,
+            value.as_mut_ptr().cast(),
             &mut len,
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: Kernel initialized the `xdp_mmap_offsets` structure on `rc == 0`.
-    Ok(unsafe { offsets.assume_init() })
+    // SAFETY: All call sites use Linux ABI structs containing only integers;
+    // the kernel initialized the returned bytes, and any unwritten fields are zero.
+    Ok(unsafe { value.assume_init() })
 }
 
 fn bind_xsk(
@@ -589,34 +985,35 @@ fn bind_xsk(
     } else {
         0
     };
-
-    if prefer_zerocopy {
-        let sa_zc = libc::sockaddr_xdp {
-            sxdp_family: libc::AF_XDP as u16,
-            sxdp_flags: libc::XDP_ZEROCOPY | wakeup_flag,
-            sxdp_ifindex: ifindex,
-            sxdp_queue_id: queue_id,
-            sxdp_shared_umem_fd: 0,
-        };
-        if try_bind_sockaddr(fd, &sa_zc).is_ok() {
-            return Ok(XskBindMode::ZeroCopy);
-        }
-        if !allow_copy_fallback {
-            return Err(DataplaneError::UnsupportedBindMode);
-        }
-    }
-
-    let sa_copy = libc::sockaddr_xdp {
-        sxdp_family: libc::AF_XDP as u16,
-        sxdp_flags: libc::XDP_COPY | wakeup_flag,
-        sxdp_ifindex: ifindex,
-        sxdp_queue_id: queue_id,
-        sxdp_shared_umem_fd: 0,
+    let bind = |mode| {
+        try_bind_sockaddr(
+            fd,
+            &libc::sockaddr_xdp {
+                sxdp_family: libc::AF_XDP as u16,
+                sxdp_flags: mode | wakeup_flag,
+                sxdp_ifindex: ifindex,
+                sxdp_queue_id: queue_id,
+                sxdp_shared_umem_fd: 0,
+            },
+        )
     };
-    if try_bind_sockaddr(fd, &sa_copy).is_ok() {
-        return Ok(XskBindMode::Copy);
+    if prefer_zerocopy {
+        match bind(libc::XDP_ZEROCOPY) {
+            Ok(()) => {}
+            Err(err) if !allow_copy_fallback => return Err(err.into()),
+            Err(_) => bind(libc::XDP_COPY)?,
+        }
+    } else {
+        bind(libc::XDP_COPY)?;
     }
-    Err(DataplaneError::UnsupportedBindMode)
+    let options: libc::xdp_options = get_sockopt(fd, libc::XDP_OPTIONS)?;
+    if options.flags & libc::XDP_OPTIONS_ZEROCOPY != 0 {
+        Ok(XskBindMode::ZeroCopy)
+    } else if prefer_zerocopy && !allow_copy_fallback {
+        Err(DataplaneError::UnsupportedBindMode)
+    } else {
+        Ok(XskBindMode::Copy)
+    }
 }
 
 fn try_bind_sockaddr(fd: RawFd, sa: &libc::sockaddr_xdp) -> io::Result<()> {

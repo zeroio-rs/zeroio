@@ -3,7 +3,7 @@
 pub mod af_xdp;
 pub mod ebpf;
 
-pub use af_xdp::{AfXdpConfig, AfXdpDevice};
+pub use af_xdp::{AfXdpConfig, AfXdpDevice, AfXdpStatistics, AfXdpTxFrame, AfXdpTxPool};
 pub use ebpf::{XdpAttachment, XdpController};
 
 use std::fmt;
