@@ -479,7 +479,7 @@ impl TcpStack {
                     seq: cookie_isn,
                     ack: th.seq.wrapping_add(1),
                     flags: TCP_FLAG_SYN | TCP_FLAG_ACK,
-                    window: u16::MAX,
+                    window: self.config.rx_buf_size.min(usize::from(u16::MAX)) as u16,
                     mss: Some(peer_mss),
                     ttl: self.config.ttl,
                 });

@@ -77,6 +77,8 @@ pub struct QueueStats {
     pub udp_rx: u64,
     pub udp_tx: u64,
     pub parse_errors: u64,
+    /// XSK RX or TX wakeup operations that failed.
+    pub device_errors: u64,
 }
 
 /// Per-iteration counts returned by [`QueueReactor::poll_once`].
@@ -218,10 +220,13 @@ impl<D: XskDevice> QueueReactor<D> {
             payload,
         };
         let encoded_len = {
-            let Some(buf) = self.device.frame_buf_mut(tok.addr) else {
-                return Err(TxSubmitError::FrameTooLarge);
-            };
-            encode_udp_frame(buf, &spec).map_err(|_| TxSubmitError::FrameTooLarge)?
+            self.device
+                .frame_buf_mut(tok.addr)
+                .and_then(|buf| encode_udp_frame(buf, &spec).ok())
+        };
+        let Some(encoded_len) = encoded_len else {
+            self.device.release_tx_frame(tok);
+            return Err(TxSubmitError::FrameTooLarge);
         };
         tok.len = encoded_len as u32;
         if let Admit::Wait(delay) =
@@ -233,7 +238,10 @@ impl<D: XskDevice> QueueReactor<D> {
             self.deferred_tx.push_back(tok);
             return Ok(payload.len());
         }
-        self.device.submit_tx(tok)?;
+        if let Err(err) = self.device.submit_tx(tok) {
+            self.device.release_tx_frame(tok);
+            return Err(err);
+        }
         self.stats.tx_frames += 1;
         self.stats.udp_tx += 1;
         let flow = UdpFlowKey::new(local, peer);
@@ -304,7 +312,9 @@ impl<D: XskDevice> QueueReactor<D> {
                     self.stats.parse_errors += 1;
                 }
             }
-            self.device.recycle_rx(tok);
+        }
+        if self.device.recycle_rx_frames(&self.rx_scratch).is_err() {
+            self.stats.device_errors += 1;
         }
 
         self.tcp.on_timer(now);
@@ -330,11 +340,19 @@ impl<D: XskDevice> QueueReactor<D> {
             );
             if action == CodelAction::Drop {
                 self.deferred_tx.pop_front();
+                self.device.release_tx_frame(tok);
                 self.stats.tx_drops += 1;
                 continue;
             }
-            if self.device.submit_tx(tok).is_err() {
-                break;
+            match self.device.submit_tx(tok) {
+                Ok(()) => {}
+                Err(TxSubmitError::RingFull) => break,
+                Err(_) => {
+                    self.deferred_tx.pop_front();
+                    self.device.release_tx_frame(tok);
+                    self.stats.tx_drops += 1;
+                    continue;
+                }
             }
             self.deferred_tx.pop_front();
             outcome.tx_frames += 1;
@@ -352,20 +370,21 @@ impl<D: XskDevice> QueueReactor<D> {
             return;
         };
         let encoded_len = {
-            let Some(buf) = self.device.frame_buf_mut(tok.addr) else {
-                return;
-            };
-            let Some(len) = encode_arp_reply_ipv4(
-                buf,
-                arp.vlan_id,
-                self.config.local_mac,
-                arp.target_ip,
-                arp.sender_mac,
-                arp.sender_ip,
-            ) else {
-                return;
-            };
-            len
+            self.device.frame_buf_mut(tok.addr).and_then(|buf| {
+                encode_arp_reply_ipv4(
+                    buf,
+                    arp.vlan_id,
+                    self.config.local_mac,
+                    arp.target_ip,
+                    arp.sender_mac,
+                    arp.sender_ip,
+                )
+            })
+        };
+        let Some(encoded_len) = encoded_len else {
+            self.device.release_tx_frame(tok);
+            self.stats.tx_drops += 1;
+            return;
         };
         tok.len = encoded_len as u32;
         if self.device.submit_tx(tok).is_ok() {
@@ -407,14 +426,15 @@ impl<D: XskDevice> QueueReactor<D> {
             let Some(mut tok) = device.alloc_tx_frame() else {
                 return false;
             };
-            let Some(dst) = device.frame_buf_mut(tok.addr) else {
-                return false;
-            };
-            if wire.len() > dst.len() {
+            let Some(dst) = device
+                .frame_buf_mut(tok.addr)
+                .and_then(|buf| buf.get_mut(..wire.len()))
+            else {
+                device.release_tx_frame(tok);
                 stats.tx_drops += 1;
                 return false;
-            }
-            dst[..wire.len()].copy_from_slice(wire);
+            };
+            dst.copy_from_slice(wire);
             tok.len = wire.len() as u32;
             match device.submit_tx(tok) {
                 Ok(()) => {
@@ -423,12 +443,19 @@ impl<D: XskDevice> QueueReactor<D> {
                     outcome.tx_frames += 1;
                     true
                 }
-                Err(_) => false,
+                Err(_) => {
+                    device.release_tx_frame(tok);
+                    false
+                }
             }
         });
 
-        if submitted_any && self.device.kick_tx().is_ok() {
-            self.stats.tx_kicks += 1;
+        // Keep making progress even if this iteration could not submit a new
+        // frame because a copy-mode driver's TX ring is still full.
+        match self.device.kick_tx() {
+            Ok(()) if submitted_any => self.stats.tx_kicks += 1,
+            Ok(()) => {}
+            Err(_) => self.stats.device_errors += 1,
         }
     }
 

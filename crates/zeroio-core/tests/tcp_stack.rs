@@ -386,6 +386,7 @@ fn syn_cookie_stateless_accept_and_transfer() {
         TcpConfig {
             src_mac: s_mac,
             syn_cookies: true,
+            rx_buf_size: 1024,
             ..TcpConfig::default()
         },
         SynCookieKey::from_seed(*b"ck-server-000002"),
@@ -754,7 +755,12 @@ fn zero_window_probe_and_zero_copy_peek_consume_recover_stall() {
     received.extend_from_slice(p2);
     assert_eq!(net.server.consume_rx(sh, first_take).unwrap(), first_take);
 
-    // Advance past ZWP persist timer so client probes and drains remaining 1536 bytes.
+    // An immediate window-update ACK reaches the peer, letting more data
+    // arrive before a persist probe is due.
+    net.step_until(net.now + Duration::from_millis(20));
+    let (p1, p2) = net.server.peek_rx(sh).unwrap();
+    assert_eq!(p1.len() + p2.len(), 1024);
+
     for _ in 0..8 {
         net.step_until(net.now + Duration::from_millis(260));
         let (s1, s2) = net.server.peek_rx(sh).unwrap();

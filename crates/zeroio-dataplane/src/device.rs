@@ -12,6 +12,8 @@ pub enum TxSubmitError {
     RingFull,
     NoFreeFrames,
     FrameTooLarge,
+    /// Descriptor not owned by this queue's TX path.
+    InvalidFrame,
     DeviceError(i32),
 }
 
@@ -34,14 +36,26 @@ pub trait XskDevice {
     /// Mutably borrow the writable payload region of a TX UMEM frame (after headroom).
     fn frame_buf_mut(&mut self, addr: u64) -> Option<&mut [u8]>;
 
-    /// Enqueue a populated TX UMEM frame onto the TX ring.
+    /// Enqueue a populated TX UMEM frame onto the TX ring. On error the caller
+    /// still owns the frame and must retry submission or release it.
     fn submit_tx(&mut self, token: UmemFrameToken) -> Result<(), TxSubmitError>;
+
+    /// Return a reserved TX frame that was not submitted.
+    fn release_tx_frame(&mut self, token: UmemFrameToken);
 
     /// Notify the kernel/NIC that TX descriptors are ready.
     fn kick_tx(&mut self) -> Result<(), TxSubmitError>;
 
     /// Return a consumed RX frame back to the Fill ring.
     fn recycle_rx(&mut self, token: UmemFrameToken);
+
+    /// Recycle a batch and resume RX if the device was waiting for frames.
+    fn recycle_rx_frames(&mut self, tokens: &[UmemFrameToken]) -> std::io::Result<()> {
+        for token in tokens {
+            self.recycle_rx(*token);
+        }
+        Ok(())
+    }
 
     /// Drain up to `max` completed TX frames from the Completion ring.
     fn reclaim_completions(&mut self, max: usize) -> usize;
@@ -192,6 +206,10 @@ impl XskDevice for LoopbackXskDevice {
         let data_addr = token.addr + u64::from(self.slab.config().headroom);
         self.tx_ring.push_back((data_addr, token.len));
         Ok(())
+    }
+
+    fn release_tx_frame(&mut self, token: UmemFrameToken) {
+        self.slab.free_frame(token.addr);
     }
 
     fn kick_tx(&mut self) -> Result<(), TxSubmitError> {
