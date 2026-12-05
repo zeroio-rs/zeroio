@@ -1,60 +1,31 @@
-# AGENTS.md — Zeroio Engineering & Repository Constraints
+# zeroio 硬约束
 
-Zeroio is an **open-source (0BSD), memory-safe, zero-copy Rust network dataplane**.
-Keep this repository lean, clean, and strictly decoupled from private downstream products.
+开源(0BSD)内存安全零拷贝 Rust 网络数据面。与私有下游严格解耦。审查口径见 workspace 根 REVIEW.md(致命模式:**it corrupts**)。
 
-## 1. Repository Cleanliness & Documentation Discipline
+## 仓容纪律
 
-- **No process-artifact bloat**: Never commit `tasks/`, `plans/`, `evidence/`, `perf-reports/`, `CURSOR.md`, `todo.md`, AI handoff notes, or dated investigation logs (`*-2026-*.md`) into this repository. Keep investigation notes in Issues, PR descriptions, or an untracked `.local/` directory.
-- **Allowed top-level Markdown files only**:
-  - `README.md` — crate overview, status, and quick start
-  - `AGENTS.md` — engineering & agent constraints (this file)
-  - `ARCHITECTURE.md` — crate boundaries, ownership model, and dataplane invariants
-  - `CHANGELOG.md` — release history by semantic version
-- **API documentation lives in code**: Document public items with `//!` / `///` Rustdoc comments checked by CI (`RUSTDOCFLAGS="-D warnings"`). Do not duplicate API reference docs in separate Markdown files.
+- 禁提交 `tasks/`、`plans/`、`evidence/`、AI handoff、日期调查日志——调查进 Issue/PR 描述。
+- 顶层 md 只允许 `README/AGENTS/ARCHITECTURE/CHANGELOG`;API 文档写在 Rustdoc(CI `-D warnings` 检查)。
 
-## 2. Crate Boundaries & Safety Invariants
+## Crate 边界(硬不变量)
 
-| Crate | Allowed Scope | Hard Invariant |
-| --- | --- | --- |
-| `zeroio-xdp-common` | Shared `#[repr(C)]` ABI types & constants | Must compile with `--no-default-features` (`#![no_std]`). Explicit padding and layout tests required for every ABI struct. |
-| `zeroio-core` | Congestion control, packet parsing/inspection, sans-I/O TCP/UDP, scheduling, deterministic `sim` | **`#![forbid(unsafe_code)]`**. Pure sans-I/O: zero OS sockets, zero async runtime deps, no `std::time::Instant::now()` inside state machines (pass `TransportInstant` explicitly). |
-| `zeroio-dataplane` | Thread-per-core AF_XDP / UMEM / XSK runtime & kernel fallback | `unsafe` strictly confined to Linux FFI/UMEM/ring modules with a `// SAFETY:` comment on every `unsafe` block. |
-| `zeroio-xdp-ebpf` | Kernel XDP/eBPF program (`bpfel-unknown-none`) | Verifier-safe bounded loops, explicit bounds checks, `// SAFETY:` on every `unsafe` block, `publish = false`. |
-| `zeroio` | Public facade crate | Re-exports stable public surfaces only; no implementation logic. |
+| crate | 不变量 |
+|---|---|
+| `zeroio-xdp-common` | `#![no_std]` 可编译;每个 ABI 结构有显式 padding+布局测试 |
+| `zeroio-core` | `#![forbid(unsafe_code)]`;纯 sans-I/O,状态机内禁 `Instant::now()`(显式传 `TransportInstant`) |
+| `zeroio-dataplane` | `unsafe` 只限 FFI/UMEM/ring 模块,每个块有 `// SAFETY:` |
+| `zeroio-xdp-ebpf` | verifier 安全有界循环;`publish = false` |
+| `zeroio` | facade,只 re-export |
 
-## 3. Hot-Path & Reliability Rules
+## 热路径
 
-- **Zero per-packet heap allocation**: No `Vec`, `String`, `Box`, or `format!` on L2–L4 parsing, SNI/QUIC inspection, congestion control, pacing, or XSK RX/TX packet loops.
-- **No panics on untrusted wire input**: Never call `unwrap()`, `expect()`, `panic!()`, or unchecked indexing on packet bytes or remote peer fields. Malformed inputs must fail-closed with typed errors or drop/parse counters.
-- **Thread-per-Core ownership**: Per-queue dataplane loops own their UMEM frame slots (`UmemFrameToken`) and connection slabs (`ConnSlab`) without cross-thread `mpsc` hops or mutexes on the packet path.
-- **No silent degradation**: Never swallow errors, fabricate metrics/success states, or disable safety checks to make tests pass.
-- **Deterministic simulation first**: New congestion-control, scheduling, or TCP state-machine behavior must have reproducible tests in `zeroio-core` (`sim` / unit tests) before dataplane integration.
+- L2–L4 解析/SNI/QUIC 检查/拥塞控制/XSK RX-TX 环路:**零逐包堆分配**。
+- 不信任输入无 panic:wire 字节/对端字段上禁 `unwrap`/`expect`/未检查索引——畸形输入 typed error 或 drop+计数。
+- thread-per-core 所有权:队列环路独占 UMEM 帧槽与连接 slab,包路径无跨线程 mpsc/mutex。
+- 新拥塞控制/调度/TCP 状态机行为:先有 `zeroio-core` 确定性 sim 测试,再进 dataplane。
 
-## 4. Lints, Formatting & Toolchain
+## IP 与验证
 
-- Toolchain pinned to **Rust `1.100.0`** (`edition = "2024"`).
-- Workspace lints deny all compiler warnings, broken/private Rustdoc links, `dbg!`, `todo!`, `unimplemented!`, and undocumented `unsafe` blocks.
-- **Eliminate warnings at the root cause**: Never add blanket `#[allow(...)]` or `--cap-lints`. If an exception is genuinely unavoidable, use narrowly scoped `#[expect(lint, reason = "...")]`.
-
-## 5. Open-Source & Clean-Room IP Policy (`0BSD`)
-
-- Every crate in this repository (except `zeroio-xdp-ebpf` which is `publish = false`) is published under **`0BSD`**.
-- **Strict decoupling**: Never reference or embed private downstream infrastructure, internal domains, production IPs, credentials, proprietary business logic, or internal product names.
-- Do not copy code from GPL/AGPL or incompatible-license repositories.
-
-## 6. Verification Gate & Commit Conventions
-
-Run before pushing or opening a PR:
-
-```bash
-cargo fmt --all --check
-cargo check --workspace --all-targets
-cargo check -p zeroio-xdp-common --no-default-features
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-```
-
-- Commits use Conventional Commits (`<scope>: <summary>`, e.g. `core: ...`, `dataplane: ...`, `xdp: ...`, `ci: ...`).
-- Author/committer must be the repository owner (`Zypixh <moying8259@gmail.com>`); no bot/AI `Co-Authored-By` trailers.
+- 0BSD;禁引用/内嵌私有下游基建、内网域名、生产 IP、凭据、专有业务逻辑;不从 GPL/AGPL 仓拷贝。
+- 推送前:`cargo fmt --check`、`cargo check --workspace --all-targets`、`check -p zeroio-xdp-common --no-default-features`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`RUSTDOCFLAGS=-D warnings cargo doc`。
+- Conventional Commits;署名仅项目所有者。
