@@ -225,11 +225,22 @@ impl TimingWheel {
                 }
             }
         }
+        let mut dirty_slots = [false; SLOTS];
         for (s, pos) in dead.into_iter().rev() {
             // positions were recorded in iteration order — removing in
             // reverse keeps indices valid within each slot.
             if self.slots[0][s].remove(pos).is_some() {
                 self.len -= 1;
+                dirty_slots[s] = true;
+            }
+        }
+        for (s, &dirty) in dirty_slots.iter().enumerate() {
+            if dirty {
+                self.slot_min[0][s] = self.slots[0][s]
+                    .iter()
+                    .map(|i| i.due_us)
+                    .min()
+                    .unwrap_or(u64::MAX);
             }
         }
         let (s, pos) = match best {
@@ -397,7 +408,7 @@ impl NodeBudget {
             self.tokens -= charge;
             return Admit::Now;
         }
-        Admit::Wait(Duration::from_micros(wait_us as u64))
+        Admit::Wait(Duration::from_micros(wait_us.ceil().max(1.0) as u64))
     }
 }
 
@@ -475,10 +486,21 @@ impl Scheduler {
     pub fn schedule(&mut self, flow: FlowId, tier: u8, due: TransportInstant) {
         let tier = tier.min(2);
         if !self.flows.contains_key(&flow) && self.flows.len() >= self.max_flows {
-            // Bounded table: refuse new registrations at capacity — the
-            // caller treats a refused schedule as "send immediately"
-            // (no scheduler guarantee, never silently dropped).
-            return;
+            // Reclaim an inactive flow (no pending wheel token and not in eligible queues)
+            // before refusing registration.
+            if let Some(&stale) = self
+                .flows
+                .iter()
+                .find(|(id, f)| f.token.is_none() && !self.in_eligible.contains_key(id))
+                .map(|(id, _)| id)
+            {
+                self.flows.remove(&stale);
+            } else {
+                // Bounded table: refuse new registrations at capacity — the
+                // caller treats a refused schedule as "send immediately"
+                // (no scheduler guarantee, never silently dropped).
+                return;
+            }
         }
         let f = self.flows.entry(flow).or_insert_with(|| SchedFlow {
             tier,
@@ -498,11 +520,7 @@ impl Scheduler {
         self.in_eligible.remove(&flow);
     }
 
-    /// Pop the next eligible flow at `now`: wheel deadline first, then
-    /// tier DRR among eligible flows, then node budget admission. The
-    /// returned flow's caller still checks transport credit + XSK slot.
-    pub fn next(&mut self, now: TransportInstant) -> Option<FlowId> {
-        // Drain newly-due wheel entries into tier queues.
+    fn drain_wheel_into_eligible(&mut self, now: TransportInstant) {
         loop {
             let due = self.wheel.pop_due(now, &mut |flow, g| {
                 self.flows
@@ -513,6 +531,9 @@ impl Scheduler {
             });
             match due {
                 Some(f) => {
+                    if let Some(entry) = self.flows.get_mut(&f) {
+                        entry.token = None;
+                    }
                     if self.in_eligible.contains_key(&f) {
                         continue;
                     }
@@ -523,6 +544,13 @@ impl Scheduler {
                 None => break,
             }
         }
+    }
+
+    /// Pop the next eligible flow at `now`: wheel deadline first, then
+    /// tier DRR among eligible flows, then node budget admission. The
+    /// returned flow's caller still checks transport credit + XSK slot.
+    pub fn next(&mut self, now: TransportInstant) -> Option<FlowId> {
+        self.drain_wheel_into_eligible(now);
         // Tier DRR: pick the highest-tier flow with deficit coverage.
         for (eligible, &quantum) in self.eligible.iter_mut().zip(TIER_QUANTUM.iter()) {
             while let Some(&f) = eligible.front() {
@@ -541,6 +569,23 @@ impl Scheduler {
             }
         }
         None
+    }
+
+    /// Drain due flows at `now` from the timing wheel and pop up to `max`
+    /// ready flows into `out`, marking each popped flow completed so due
+    /// wheel entries do not pin [`Self::next_due`] once their deadline passes.
+    pub fn pop_ready(&mut self, now: TransportInstant, max: usize, out: &mut Vec<FlowId>) -> usize {
+        self.drain_wheel_into_eligible(now);
+        let mut drained = 0usize;
+        while drained < max {
+            let Some(flow) = self.next(now) else {
+                break;
+            };
+            self.complete(flow);
+            out.push(flow);
+            drained += 1;
+        }
+        drained
     }
 
     /// Charge `len` wire bytes against the picked flow's deficit and
@@ -737,5 +782,25 @@ mod tests {
         s.revoke_lease(0);
         assert!(!s.charge_lease(0, 1, at(0)));
         let _ = l;
+    }
+
+    #[test]
+    fn pop_ready_clears_next_due_including_rescheduled_entries() {
+        let mut s = Scheduler::new(None, 0);
+        // Schedule flow 1 at t=1000, then reschedule to t=2000 (leaving a dead entry at t=1000).
+        s.schedule(1, 0, at(1_000));
+        s.schedule(1, 0, at(2_000));
+        s.schedule(2, 1, at(1_500));
+
+        let mut ready = Vec::new();
+        // At t=1_200, only the dead entry for flow 1 at 1_000 is due; reaping it must advance next_due.
+        assert_eq!(s.pop_ready(at(1_200), 16, &mut ready), 0);
+        assert!(ready.is_empty());
+        assert_eq!(s.next_due(), Some(at(1_500)));
+
+        // At t=2_500, both live flows drain and next_due becomes None.
+        assert_eq!(s.pop_ready(at(2_500), 16, &mut ready), 2);
+        assert_eq!(ready, vec![1, 2]);
+        assert_eq!(s.next_due(), None);
     }
 }

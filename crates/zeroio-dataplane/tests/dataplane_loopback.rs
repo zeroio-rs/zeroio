@@ -233,3 +233,289 @@ fn oversized_and_ring_full_udp_do_not_exhaust_umem() {
     assert_eq!(queue.poll_once(now).reclaimed_completions, 1);
     assert_eq!(queue.device().free_tx_frames(), baseline);
 }
+
+#[test]
+fn deferred_tx_codel_measures_real_sojourn_and_drops_sustained_overload() {
+    let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let mac_a = [0x02, 0x10, 0x00, 0x00, 0x00, 0x01];
+    let mac_b = [0x02, 0x10, 0x00, 0x00, 0x00, 0x02];
+    let local = SocketAddr::new(ip_a, 6000);
+    let peer = SocketAddr::new(ip_b, 7000);
+
+    let umem = UmemConfig {
+        frame_count: 512,
+        fill_ring_size: 128,
+        comp_ring_size: 128,
+        rx_ring_size: 128,
+        tx_ring_size: 128,
+        ..UmemConfig::default()
+    };
+    let mut cfg = QueueConfig::new(0, mac_a, vec![ip_a], SynCookieKey::from_seed([7u8; 16]));
+    // 1 MB/s (1000 B burst) with 0 overhead so two 600B frames exhaust the burst and defer the rest.
+    cfg.rate_bps = Some(1_000_000);
+    cfg.link_overhead_bytes = 0;
+
+    let mut reactor = QueueReactor::new(LoopbackXskDevice::new(0, umem, XskBindMode::Copy), cfg);
+
+    // Enqueue 40 bursts of deferred UDP frames every 5 ms while draining 15 ms after enqueue
+    // (sustained 15 ms sojourn > 5 ms CoDel target for > 100 ms interval).
+    let payload = [0xABu8; 500];
+    let mut now = TransportInstant::from_micros(10_000);
+    for round in 0..30u64 {
+        let enq_t = now;
+        // Burn initial burst then enqueue 3 deferred frames at `enq_t`.
+        for _ in 0..5 {
+            reactor
+                .send_udp(local, peer, Some(mac_b), None, &payload, enq_t)
+                .unwrap();
+        }
+        // Advance 15 ms so deferred frames experience a real 15 ms sojourn when drained.
+        now = enq_t.saturating_add(Duration::from_millis(15));
+        // Drain TX ring between rounds so frames don't stall on RingFull.
+        while reactor.device_mut().pop_tx_packet().is_some() {}
+        reactor.poll_once(now);
+        let _ = round;
+    }
+
+    assert!(
+        reactor.codel().is_dropping() || reactor.codel().dropped > 0,
+        "CoDel must observe real non-zero sojourn on deferred_tx (packets_in={}, dropped={})",
+        reactor.codel().packets_in,
+        reactor.codel().dropped,
+    );
+    assert!(reactor.codel().dropped > 0);
+    assert!(reactor.stats().tx_drops >= reactor.codel().dropped);
+}
+
+#[test]
+fn scheduler_pop_ready_unpins_next_sleep_duration_and_separates_flows() {
+    let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let mac_a = [0x02, 0x20, 0x00, 0x00, 0x00, 0x01];
+    let mac_b = [0x02, 0x20, 0x00, 0x00, 0x00, 0x02];
+
+    let mut cfg = QueueConfig::new(0, mac_a, vec![ip_a], SynCookieKey::from_seed([8u8; 16]));
+    cfg.rate_bps = Some(1_000_000);
+    cfg.link_overhead_bytes = 0;
+
+    let mut reactor = QueueReactor::new(
+        LoopbackXskDevice::new(0, UmemConfig::default(), XskBindMode::Copy),
+        cfg,
+    );
+
+    let t0 = TransportInstant::from_micros(50_000);
+    let payload = [0x42u8; 500];
+    let flow1_local = SocketAddr::new(ip_a, 5001);
+    let flow1_peer = SocketAddr::new(ip_b, 9001);
+    let flow2_local = SocketAddr::new(ip_a, 5002);
+    let flow2_peer = SocketAddr::new(ip_b, 9002);
+
+    // Exhaust the 1ms (1000B) burst so both distinct UDP flows hit Admit::Wait.
+    reactor
+        .send_udp(flow1_local, flow1_peer, Some(mac_b), None, &payload, t0)
+        .unwrap();
+    reactor
+        .send_udp(flow1_local, flow1_peer, Some(mac_b), None, &payload, t0)
+        .unwrap();
+    reactor
+        .send_udp(flow1_local, flow1_peer, Some(mac_b), None, &payload, t0)
+        .unwrap();
+    reactor
+        .send_udp(flow2_local, flow2_peer, Some(mac_b), None, &payload, t0)
+        .unwrap();
+
+    assert!(
+        reactor.scheduler().next_due().is_some(),
+        "Admit::Wait must schedule a deadline in the timing wheel"
+    );
+    assert!(
+        reactor.scheduler().len() >= 2,
+        "distinct UDP sessions must receive distinct scheduler flow IDs"
+    );
+
+    // Advance well past the Wait deadlines and poll until deferred TX drains.
+    let mut now = t0.saturating_add(Duration::from_millis(5));
+    for _ in 0..4 {
+        while reactor.device_mut().pop_tx_packet().is_some() {}
+        reactor.poll_once(now);
+        now = now.saturating_add(Duration::from_millis(5));
+    }
+
+    assert_eq!(
+        reactor.scheduler().next_due(),
+        None,
+        "due scheduler entries must be drained by pop_ready"
+    );
+    let idle_cap = Duration::from_millis(10);
+    assert_eq!(
+        reactor.next_sleep_duration(now, idle_cap),
+        idle_cap,
+        "next_sleep_duration must not stay permanently pinned to Duration::ZERO"
+    );
+}
+
+struct FaultyXskDevice {
+    inner: LoopbackXskDevice,
+    fail_kick_tx: bool,
+    poll_wait_error: Option<i32>,
+}
+
+impl zeroio_dataplane::XskDevice for FaultyXskDevice {
+    fn queue_id(&self) -> u32 {
+        self.inner.queue_id()
+    }
+    fn bind_mode(&self) -> XskBindMode {
+        self.inner.bind_mode()
+    }
+    fn fd(&self) -> Option<i32> {
+        self.inner.fd()
+    }
+    fn recv_batch(&mut self, max: usize, out: &mut Vec<zeroio_dataplane::UmemFrameToken>) -> usize {
+        self.inner.recv_batch(max, out)
+    }
+    fn frame_data(&self, token: zeroio_dataplane::UmemFrameToken) -> Option<&[u8]> {
+        self.inner.frame_data(token)
+    }
+    fn alloc_tx_frame(&mut self) -> Option<zeroio_dataplane::UmemFrameToken> {
+        self.inner.alloc_tx_frame()
+    }
+    fn frame_buf_mut(&mut self, addr: u64) -> Option<&mut [u8]> {
+        self.inner.frame_buf_mut(addr)
+    }
+    fn submit_tx(
+        &mut self,
+        token: zeroio_dataplane::UmemFrameToken,
+    ) -> Result<(), zeroio_dataplane::TxSubmitError> {
+        self.inner.submit_tx(token)
+    }
+    fn release_tx_frame(&mut self, token: zeroio_dataplane::UmemFrameToken) {
+        self.inner.release_tx_frame(token)
+    }
+    fn kick_tx(&mut self) -> Result<(), zeroio_dataplane::TxSubmitError> {
+        if self.fail_kick_tx {
+            Err(zeroio_dataplane::TxSubmitError::DeviceError(5))
+        } else {
+            self.inner.kick_tx()
+        }
+    }
+    fn recycle_rx(&mut self, token: zeroio_dataplane::UmemFrameToken) {
+        self.inner.recycle_rx(token)
+    }
+    fn reclaim_completions(&mut self, max: usize) -> usize {
+        self.inner.reclaim_completions(max)
+    }
+    fn poll_wait(&mut self, timeout: Duration) -> std::io::Result<()> {
+        if let Some(code) = self.poll_wait_error {
+            Err(std::io::Error::from_raw_os_error(code))
+        } else {
+            self.inner.poll_wait(timeout)
+        }
+    }
+}
+
+#[test]
+fn kick_tx_and_poll_wait_errors_count_device_errors_without_inflating_tx_kicks() {
+    let ip_s = Ipv4Addr::new(10, 99, 0, 2);
+    let ip_c = Ipv4Addr::new(10, 99, 0, 1);
+    let mac_s = [0x02, 0x30, 0x00, 0x00, 0x00, 0x02];
+    let mac_c = [0x02, 0x30, 0x00, 0x00, 0x00, 0x01];
+
+    let mut cfg = QueueConfig::new(
+        0,
+        mac_s,
+        vec![IpAddr::V4(ip_s)],
+        SynCookieKey::from_seed([9u8; 16]),
+    );
+    cfg.rate_bps = Some(1_000_000);
+    cfg.link_overhead_bytes = 0;
+
+    let dev = FaultyXskDevice {
+        inner: LoopbackXskDevice::new(0, UmemConfig::default(), XskBindMode::Copy),
+        fail_kick_tx: true,
+        poll_wait_error: None,
+    };
+    let mut reactor = QueueReactor::new(dev, cfg);
+
+    // 1) ARP reply kick_tx failure: counts device_errors, NOT tx_kicks.
+    let t0 = TransportInstant::from_micros(10_000);
+    let arp_req = build_arp_request(mac_c, ip_c, ip_s);
+    assert!(reactor.device_mut().inner.push_rx_packet(&arp_req));
+    reactor.poll_once(t0);
+    assert_eq!(reactor.stats().arp_replies_sent, 1);
+    assert_eq!(reactor.stats().tx_kicks, 0);
+    assert!(reactor.stats().device_errors >= 2); // send_arp_reply + flush_tcp_tx kick_tx
+
+    // 2) Deferred UDP drain kick_tx failure: counts device_errors, NOT tx_kicks.
+    let local = SocketAddr::new(IpAddr::V4(ip_s), 5000);
+    let peer = SocketAddr::new(IpAddr::V4(ip_c), 6000);
+    let payload = [0x55u8; 500];
+    // Immediate send_udp fails kick_tx -> returns Err and bumps device_errors without tx_kicks.
+    let before_errs = reactor.stats().device_errors;
+    assert_eq!(
+        reactor.send_udp(local, peer, Some(mac_c), None, &payload, t0),
+        Err(zeroio_dataplane::TxSubmitError::DeviceError(5))
+    );
+    assert_eq!(reactor.stats().tx_kicks, 0);
+    assert_eq!(reactor.stats().device_errors, before_errs + 1);
+
+    // Burn remainder of 1ms burst and defer a frame via Admit::Wait.
+    let _ = reactor.send_udp(local, peer, Some(mac_c), None, &payload, t0);
+    assert_eq!(
+        reactor.send_udp(local, peer, Some(mac_c), None, &payload, t0),
+        Ok(payload.len())
+    );
+    let before_drain_errs = reactor.stats().device_errors;
+    let t1 = t0.saturating_add(Duration::from_millis(5));
+    reactor.poll_once(t1);
+    assert_eq!(reactor.stats().tx_kicks, 0);
+    assert!(reactor.stats().device_errors >= before_drain_errs + 2);
+
+    // 3) Fatal poll_wait error (EBADF = 9) increments device_errors in run_step.
+    reactor.device_mut().fail_kick_tx = false;
+    // Drain any remaining deferred frame so the queue is truly idle before testing poll_wait.
+    let t_drain = t1.saturating_add(Duration::from_millis(20));
+    reactor.poll_once(t_drain);
+    reactor.device_mut().poll_wait_error = Some(9);
+    let before_poll_errs = reactor.stats().device_errors;
+    let t2 = t_drain.saturating_add(Duration::from_millis(10));
+    let step = reactor.run_step(t2, Duration::from_millis(5));
+    assert_eq!(step.rx_frames, 0);
+    assert_eq!(step.tx_frames, 0);
+    assert_eq!(reactor.stats().device_errors, before_poll_errs + 1);
+}
+
+#[test]
+fn queue_config_validate_rejects_zero_bounds() {
+    let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let base = QueueConfig::new(
+        0,
+        [2, 0, 0, 0, 0, 1],
+        vec![ip],
+        SynCookieKey::from_seed([1; 16]),
+    );
+    assert!(base.validate().is_ok());
+
+    let mut bad_batch = base.clone();
+    bad_batch.rx_batch_size = 0;
+    assert!(bad_batch.validate().is_err());
+    assert!(
+        QueueReactor::try_new(
+            LoopbackXskDevice::new(0, UmemConfig::default(), XskBindMode::Copy),
+            bad_batch,
+        )
+        .is_err()
+    );
+
+    let mut bad_udp = base.clone();
+    bad_udp.max_udp_sessions = 0;
+    assert!(bad_udp.validate().is_err());
+
+    let mut bad_nbr = base.clone();
+    bad_nbr.max_neighbors = 0;
+    assert!(bad_nbr.validate().is_err());
+
+    let mut bad_rate = base;
+    bad_rate.rate_bps = Some(0);
+    assert!(bad_rate.validate().is_err());
+}

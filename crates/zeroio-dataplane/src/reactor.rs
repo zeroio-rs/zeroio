@@ -3,18 +3,67 @@
 
 use crate::device::{TxSubmitError, XskDevice};
 use crate::neighbor::{NeighborTable, encode_arp_reply_ipv4, parse_arp_ipv4};
+use crate::runtime::ConfigError;
 use crate::umem::UmemFrameToken;
 use core::net::{IpAddr, SocketAddr};
 use std::collections::VecDeque;
 use std::time::Duration;
 use zeroio_core::codel::{Codel, CodelAction, DEFAULT_INTERVAL, DEFAULT_TARGET, Stamp};
-use zeroio_core::packet::{IP_PROTO_TCP, IP_PROTO_UDP, PacketView, UdpFrameSpec, encode_udp_frame};
-use zeroio_core::sched::{Admit, MAX_BUSY_WAIT_US, Scheduler};
-use zeroio_core::{SynCookieKey, TcpConfig, TcpStack, TransportInstant, UdpFlowKey, UdpTable};
+use zeroio_core::packet::{
+    IP_PROTO_TCP, IP_PROTO_UDP, PacketView, UdpFrameSpec, encode_udp_frame, mark_ip_ecn_ce,
+};
+use zeroio_core::sched::{Admit, FlowId, MAX_BUSY_WAIT_US, Scheduler};
+use zeroio_core::{
+    ConnHandle, SynCookieKey, TcpConfig, TcpStack, TransportInstant, UdpFlowKey, UdpTable,
+};
 
 const DEFAULT_RX_BATCH_SIZE: usize = 64;
-const TX_SCRATCH_BYTES: usize = 2048;
-const UDP_SCHED_FLOW_ID: u64 = u64::MAX;
+const TCP_FLOW_ID_BIT: u64 = 1u64 << 63;
+const UDP_HASH_FLOW_ID_BIT: u64 = 1u64 << 62;
+const STATELESS_TCP_FLOW_ID: FlowId = u64::MAX;
+const ARP_FLOW_ID: FlowId = u64::MAX - 1;
+
+#[inline]
+fn tcp_sched_flow_id(handle: ConnHandle) -> FlowId {
+    TCP_FLOW_ID_BIT | ((u64::from(handle.generation) & 0x7FFF_FFFF) << 32) | u64::from(handle.index)
+}
+
+#[inline]
+fn udp_sched_flow_id(handle: Option<ConnHandle>, flow: UdpFlowKey) -> FlowId {
+    if let Some(h) = handle {
+        ((u64::from(h.generation) & 0x3FFF_FFFF) << 32) | u64::from(h.index)
+    } else {
+        UDP_HASH_FLOW_ID_BIT | (hash_udp_flow(flow) & 0x3FFF_FFFF_FFFF_FFFF)
+    }
+}
+
+fn hash_udp_flow(flow: UdpFlowKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+    for addr in [flow.local, flow.peer] {
+        match addr.ip() {
+            IpAddr::V4(v4) => mix(&v4.octets()),
+            IpAddr::V6(v6) => mix(&v6.octets()),
+        }
+        mix(&addr.port().to_be_bytes());
+    }
+    h
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DeferredTxFrame {
+    token: UmemFrameToken,
+    enqueued_at: TransportInstant,
+    ecn: u8,
+    flow_id: FlowId,
+    ready_at: Option<TransportInstant>,
+    is_udp: bool,
+}
 
 /// Per-queue configuration for a [`QueueReactor`].
 #[derive(Clone, Debug)]
@@ -62,6 +111,23 @@ impl QueueConfig {
             udp_idle_ttl: Duration::from_secs(60),
         }
     }
+
+    /// Validate queue configuration before constructing a [`QueueReactor`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.rx_batch_size == 0 {
+            return Err(ConfigError::InvalidQueue("rx_batch_size must be >= 1"));
+        }
+        if self.max_udp_sessions == 0 {
+            return Err(ConfigError::InvalidQueue("max_udp_sessions must be >= 1"));
+        }
+        if self.max_neighbors == 0 {
+            return Err(ConfigError::InvalidQueue("max_neighbors must be >= 1"));
+        }
+        if self.rate_bps == Some(0) {
+            return Err(ConfigError::InvalidQueue("rate_bps must be >= 1 when set"));
+        }
+        Ok(())
+    }
 }
 
 /// Cumulative packet and error counters recorded by a [`QueueReactor`].
@@ -102,22 +168,24 @@ pub struct QueueReactor<D: XskDevice> {
     codel: Codel,
     stats: QueueStats,
     rx_scratch: Vec<UmemFrameToken>,
-    tx_scratch: Vec<u8>,
-    deferred_tx: VecDeque<UmemFrameToken>,
+    sched_ready_scratch: Vec<FlowId>,
+    deferred_tx: VecDeque<DeferredTxFrame>,
     last_udp_evict: TransportInstant,
 }
 
 impl<D: XskDevice> QueueReactor<D> {
-    /// Create a queue reactor owning `device` and pre-allocating all hot-path scratch storage.
-    pub fn new(device: D, mut config: QueueConfig) -> Self {
+    /// Validate `config`, construct a queue reactor owning `device`, and
+    /// pre-allocate all hot-path scratch storage.
+    pub fn try_new(device: D, mut config: QueueConfig) -> Result<Self, ConfigError> {
+        config.validate()?;
         config.tcp.src_mac = config.local_mac;
-        let rx_batch = config.rx_batch_size.max(1);
+        let rx_batch = config.rx_batch_size;
         let tcp = TcpStack::new(config.tcp.clone(), config.cookie_key);
-        let udp = UdpTable::new(config.max_udp_sessions.max(16));
-        let neighbors = NeighborTable::new(config.max_neighbors.max(16));
+        let udp = UdpTable::new(config.max_udp_sessions);
+        let neighbors = NeighborTable::try_new(config.max_neighbors)?;
         let scheduler = Scheduler::new(config.rate_bps, config.link_overhead_bytes);
         let codel = Codel::new(DEFAULT_TARGET, DEFAULT_INTERVAL);
-        Self {
+        Ok(Self {
             device,
             config,
             tcp,
@@ -127,10 +195,17 @@ impl<D: XskDevice> QueueReactor<D> {
             codel,
             stats: QueueStats::default(),
             rx_scratch: Vec::with_capacity(rx_batch),
-            tx_scratch: vec![0u8; TX_SCRATCH_BYTES],
+            sched_ready_scratch: Vec::with_capacity(rx_batch),
             deferred_tx: VecDeque::with_capacity(rx_batch),
             last_udp_evict: TransportInstant::ZERO,
-        }
+        })
+    }
+
+    /// Create a queue reactor owning `device` and pre-allocating all hot-path scratch storage.
+    ///
+    /// Panics if [`QueueConfig::validate`] fails; use [`Self::try_new`] for fallible construction.
+    pub fn new(device: D, config: QueueConfig) -> Self {
+        Self::try_new(device, config).expect("invalid QueueConfig")
     }
 
     pub fn device(&self) -> &D {
@@ -229,13 +304,20 @@ impl<D: XskDevice> QueueReactor<D> {
             return Err(TxSubmitError::FrameTooLarge);
         };
         tok.len = encoded_len as u32;
-        if let Admit::Wait(delay) =
-            self.scheduler
-                .charge(now, UDP_SCHED_FLOW_ID, encoded_len as u64)
-        {
-            self.scheduler
-                .schedule(UDP_SCHED_FLOW_ID, 0, now.saturating_add(delay));
-            self.deferred_tx.push_back(tok);
+        let flow = UdpFlowKey::new(local, peer);
+        let udp_handle = self.udp.get_or_insert(flow, now);
+        let flow_id = udp_sched_flow_id(udp_handle, flow);
+        if let Admit::Wait(delay) = self.scheduler.charge(now, flow_id, encoded_len as u64) {
+            let ready_at = now.saturating_add(delay);
+            self.scheduler.schedule(flow_id, 0, ready_at);
+            self.deferred_tx.push_back(DeferredTxFrame {
+                token: tok,
+                enqueued_at: now,
+                ecn: spec.ip_ecn,
+                flow_id,
+                ready_at: Some(ready_at),
+                is_udp: true,
+            });
             return Ok(payload.len());
         }
         if let Err(err) = self.device.submit_tx(tok) {
@@ -244,13 +326,27 @@ impl<D: XskDevice> QueueReactor<D> {
         }
         self.stats.tx_frames += 1;
         self.stats.udp_tx += 1;
-        let flow = UdpFlowKey::new(local, peer);
-        if let Some(handle) = self.udp.get_or_insert(flow, now) {
+        if let Some(handle) = udp_handle {
             self.udp.record_tx(handle, payload.len() as u64, now);
         }
-        self.device.kick_tx()?;
+        if let Err(err) = self.device.kick_tx() {
+            self.stats.device_errors += 1;
+            return Err(err);
+        }
         self.stats.tx_kicks += 1;
         Ok(payload.len())
+    }
+
+    fn drain_scheduler(&mut self, now: TransportInstant, batch_max: usize) {
+        loop {
+            self.sched_ready_scratch.clear();
+            let popped = self
+                .scheduler
+                .pop_ready(now, batch_max, &mut self.sched_ready_scratch);
+            if popped < batch_max {
+                break;
+            }
+        }
     }
 
     /// Execute one non-blocking RX -> protocol -> TX cycle without a UDP payload callback.
@@ -265,9 +361,10 @@ impl<D: XskDevice> QueueReactor<D> {
         on_udp: &mut impl FnMut(UdpFlowKey, &[u8], TransportInstant),
     ) -> PollOutcome {
         let mut outcome = PollOutcome::default();
-        let batch_max = self.config.rx_batch_size.max(1);
+        let batch_max = self.config.rx_batch_size;
         outcome.reclaimed_completions = self.device.reclaim_completions(batch_max);
 
+        self.drain_scheduler(now, batch_max);
         self.drain_deferred_tx(now, &mut outcome);
 
         self.rx_scratch.clear();
@@ -289,7 +386,7 @@ impl<D: XskDevice> QueueReactor<D> {
                     if arp.is_request {
                         self.stats.arp_requests += 1;
                         if self.owns_ip(IpAddr::V4(arp.target_ip)) {
-                            self.send_arp_reply(arp, &mut outcome);
+                            self.send_arp_reply(arp, now, &mut outcome);
                         }
                     }
                 } else if let Some(view) = PacketView::parse(frame) {
@@ -329,27 +426,56 @@ impl<D: XskDevice> QueueReactor<D> {
 
     fn drain_deferred_tx(&mut self, now: TransportInstant, outcome: &mut PollOutcome) {
         let mut kicked = false;
-        while let Some(tok) = self.deferred_tx.front().copied() {
+        while let Some(deferred) = self.deferred_tx.front().copied() {
+            if let Some(ready_at) = deferred.ready_at {
+                if now < ready_at {
+                    break;
+                }
+                if let Admit::Wait(delay) =
+                    self.scheduler
+                        .charge(now, deferred.flow_id, u64::from(deferred.token.len))
+                {
+                    let next_ready = now.saturating_add(delay);
+                    if let Some(front) = self.deferred_tx.front_mut() {
+                        front.ready_at = Some(next_ready);
+                    }
+                    self.scheduler.schedule(deferred.flow_id, 0, next_ready);
+                    break;
+                }
+            }
             let action = self.codel.dequeue(
                 now,
                 Stamp {
-                    enqueued_at: now,
-                    ecn: 0,
+                    enqueued_at: deferred.enqueued_at,
+                    ecn: deferred.ecn,
                 },
                 self.deferred_tx.len() <= 1,
             );
             if action == CodelAction::Drop {
                 self.deferred_tx.pop_front();
-                self.device.release_tx_frame(tok);
+                self.device.release_tx_frame(deferred.token);
                 self.stats.tx_drops += 1;
                 continue;
             }
-            match self.device.submit_tx(tok) {
+            if action == CodelAction::MarkCe
+                && let Some(buf) = self
+                    .device
+                    .frame_buf_mut(deferred.token.addr)
+                    .and_then(|b| b.get_mut(..deferred.token.len as usize))
+            {
+                mark_ip_ecn_ce(buf);
+            }
+            match self.device.submit_tx(deferred.token) {
                 Ok(()) => {}
-                Err(TxSubmitError::RingFull) => break,
+                Err(TxSubmitError::RingFull) => {
+                    if let Some(front) = self.deferred_tx.front_mut() {
+                        front.ready_at = None;
+                    }
+                    break;
+                }
                 Err(_) => {
                     self.deferred_tx.pop_front();
-                    self.device.release_tx_frame(tok);
+                    self.device.release_tx_frame(deferred.token);
                     self.stats.tx_drops += 1;
                     continue;
                 }
@@ -357,14 +483,25 @@ impl<D: XskDevice> QueueReactor<D> {
             self.deferred_tx.pop_front();
             outcome.tx_frames += 1;
             self.stats.tx_frames += 1;
+            if deferred.is_udp {
+                self.stats.udp_tx += 1;
+            }
             kicked = true;
         }
-        if kicked && self.device.kick_tx().is_ok() {
-            self.stats.tx_kicks += 1;
+        if kicked {
+            match self.device.kick_tx() {
+                Ok(()) => self.stats.tx_kicks += 1,
+                Err(_) => self.stats.device_errors += 1,
+            }
         }
     }
 
-    fn send_arp_reply(&mut self, arp: crate::neighbor::ArpIpv4Packet, outcome: &mut PollOutcome) {
+    fn send_arp_reply(
+        &mut self,
+        arp: crate::neighbor::ArpIpv4Packet,
+        now: TransportInstant,
+        outcome: &mut PollOutcome,
+    ) {
         let Some(mut tok) = self.device.alloc_tx_frame() else {
             self.stats.tx_drops += 1;
             return;
@@ -387,14 +524,30 @@ impl<D: XskDevice> QueueReactor<D> {
             return;
         };
         tok.len = encoded_len as u32;
-        if self.device.submit_tx(tok).is_ok() {
-            let _ = self.device.kick_tx();
-            self.stats.arp_replies_sent += 1;
-            self.stats.tx_frames += 1;
-            self.stats.tx_kicks += 1;
-            outcome.tx_frames += 1;
-        } else {
-            self.deferred_tx.push_back(tok);
+        match self.device.submit_tx(tok) {
+            Ok(()) => {
+                self.stats.arp_replies_sent += 1;
+                self.stats.tx_frames += 1;
+                outcome.tx_frames += 1;
+                match self.device.kick_tx() {
+                    Ok(()) => self.stats.tx_kicks += 1,
+                    Err(_) => self.stats.device_errors += 1,
+                }
+            }
+            Err(TxSubmitError::RingFull) => {
+                self.deferred_tx.push_back(DeferredTxFrame {
+                    token: tok,
+                    enqueued_at: now,
+                    ecn: 0,
+                    flow_id: ARP_FLOW_ID,
+                    ready_at: None,
+                    is_udp: false,
+                });
+            }
+            Err(_) => {
+                self.device.release_tx_frame(tok);
+                self.stats.tx_drops += 1;
+            }
         }
     }
 
@@ -405,37 +558,52 @@ impl<D: XskDevice> QueueReactor<D> {
         let stats = &mut self.stats;
         let codel = &mut self.codel;
 
-        self.tcp.poll_tx(now, &mut self.tx_scratch, |wire| {
+        self.tcp.poll_tx_direct(now, |meta, encode| {
+            let flow_id = match meta.conn {
+                Some(handle) => tcp_sched_flow_id(handle),
+                None => STATELESS_TCP_FLOW_ID,
+            };
             let action = codel.dequeue(
                 now,
                 Stamp {
-                    enqueued_at: now,
-                    ecn: 0,
+                    enqueued_at: meta.enqueued_at,
+                    ecn: meta.ip_ecn,
                 },
-                true,
+                meta.queue_empty,
             );
             if action == CodelAction::Drop {
                 stats.tx_drops += 1;
                 return true;
             }
-            if let Admit::Wait(delay) = scheduler.charge(now, UDP_SCHED_FLOW_ID, wire.len() as u64)
-            {
-                scheduler.schedule(UDP_SCHED_FLOW_ID, 0, now.saturating_add(delay));
-                return false;
-            }
             let Some(mut tok) = device.alloc_tx_frame() else {
                 return false;
             };
-            let Some(dst) = device
-                .frame_buf_mut(tok.addr)
-                .and_then(|buf| buf.get_mut(..wire.len()))
-            else {
-                device.release_tx_frame(tok);
-                stats.tx_drops += 1;
-                return false;
+            let encoded_len = {
+                let Some(dst) = device.frame_buf_mut(tok.addr) else {
+                    device.release_tx_frame(tok);
+                    stats.tx_drops += 1;
+                    return false;
+                };
+                match encode(dst) {
+                    Ok(len) => {
+                        if action == CodelAction::MarkCe {
+                            mark_ip_ecn_ce(&mut dst[..len]);
+                        }
+                        len
+                    }
+                    Err(_) => {
+                        device.release_tx_frame(tok);
+                        stats.tx_drops += 1;
+                        return false;
+                    }
+                }
             };
-            dst.copy_from_slice(wire);
-            tok.len = wire.len() as u32;
+            if let Admit::Wait(delay) = scheduler.charge(now, flow_id, encoded_len as u64) {
+                device.release_tx_frame(tok);
+                scheduler.schedule(flow_id, 0, now.saturating_add(delay));
+                return false;
+            }
+            tok.len = encoded_len as u32;
             match device.submit_tx(tok) {
                 Ok(()) => {
                     submitted_any = true;
@@ -483,8 +651,11 @@ impl<D: XskDevice> QueueReactor<D> {
         let outcome = self.poll_once(now);
         if outcome.rx_frames == 0 && outcome.tx_frames == 0 {
             let wait = self.next_sleep_duration(now, idle_cap);
-            if !wait.is_zero() {
-                self.device.poll_wait(wait);
+            if !wait.is_zero()
+                && let Err(err) = self.device.poll_wait(wait)
+                && err.kind() != std::io::ErrorKind::Interrupted
+            {
+                self.stats.device_errors += 1;
             }
         }
         outcome

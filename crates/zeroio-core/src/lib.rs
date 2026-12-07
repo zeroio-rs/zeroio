@@ -53,7 +53,7 @@ pub use model::PathModel;
 pub use packet::{
     AccEcnOption, FrameEncodeError, PacketView, SackBlock, TcpFrameSpec, TcpHeaderView, TcpOptions,
     UdpFrameSpec, encode_tcp_frame, encode_tcp_frame_parts, encode_udp_frame, internet_checksum,
-    l4_pseudo_checksum,
+    l4_pseudo_checksum, mark_ip_ecn_ce,
 };
 pub use path_table::{PathKey, PathSample, PathTable};
 pub use prefix::PrefixIndex;
@@ -62,6 +62,6 @@ pub use rtt::RttState;
 pub use sched::{Admit, Lease, Scheduler, TimingWheel};
 pub use tcp::{
     CcKind, ConnHandle, ConnSlab, SeqNum, SynCookieKey, TcpConfig, TcpConn, TcpConnSnapshot,
-    TcpError, TcpFourTuple, TcpStack, TcpState,
+    TcpError, TcpFourTuple, TcpStack, TcpState, TcpTxMeta,
 };
 pub use udp::{UdpFlowKey, UdpSession, UdpTable};

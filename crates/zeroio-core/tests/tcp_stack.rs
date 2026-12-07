@@ -776,3 +776,171 @@ fn zero_window_probe_and_zero_copy_peek_consume_recover_stall() {
     }
     assert_eq!(received, data);
 }
+
+fn build_tcp_with_raw_options(
+    src: ([u8; 6], SocketAddr),
+    dst: ([u8; 6], SocketAddr),
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    raw_opts_4b_aligned: &[u8],
+) -> Vec<u8> {
+    let (src_mac, src) = src;
+    let (dst_mac, dst) = dst;
+    assert_eq!(raw_opts_4b_aligned.len() % 4, 0);
+    let mut base = [0u8; 256];
+    let base_len = zeroio_core::encode_tcp_frame(
+        &mut base,
+        &zeroio_core::TcpFrameSpec {
+            src_mac,
+            dst_mac,
+            vlan_id: None,
+            src_ip: src.ip(),
+            dst_ip: dst.ip(),
+            ip_ecn: 0,
+            ttl: 64,
+            src_port: src.port(),
+            dst_port: dst.port(),
+            seq,
+            ack,
+            flags,
+            ae: false,
+            window: 65535,
+            options: zeroio_core::TcpOptions::default(),
+            payload: &[],
+        },
+    )
+    .unwrap();
+    let mut frame = Vec::with_capacity(base_len + raw_opts_4b_aligned.len());
+    frame.extend_from_slice(&base[..base_len]);
+    frame.extend_from_slice(raw_opts_4b_aligned);
+
+    let l3 = 14usize;
+    let l4 = l3 + 20;
+    let ip_total_len = (frame.len() - l3) as u16;
+    frame[l3 + 2..l3 + 4].copy_from_slice(&ip_total_len.to_be_bytes());
+    frame[l3 + 10..l3 + 12].copy_from_slice(&[0, 0]);
+    let ip_cksum = internet_checksum(&[&frame[l3..l4]]);
+    frame[l3 + 10..l3 + 12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    let data_offset_words = ((20 + raw_opts_4b_aligned.len()) / 4) as u8;
+    frame[l4 + 12] = data_offset_words << 4;
+    frame[l4 + 16..l4 + 18].copy_from_slice(&[0, 0]);
+    let tcp_cksum = zeroio_core::l4_pseudo_checksum(
+        src.ip(),
+        dst.ip(),
+        zeroio_core::packet::IP_PROTO_TCP,
+        &frame[l4..],
+    );
+    frame[l4 + 16..l4 + 18].copy_from_slice(&tcp_cksum.to_be_bytes());
+    frame
+}
+
+#[test]
+fn malformed_tcp_options_rejected_on_syn_cookie_and_established_paths() {
+    let c_mac = [0x02, 0, 0, 0, 0, 0x91];
+    let s_mac = [0x02, 0, 0, 0, 0, 0x92];
+    let c_addr: SocketAddr = "10.70.0.1:45000".parse().unwrap();
+    let s_addr: SocketAddr = "10.70.0.2:443".parse().unwrap();
+    let t0 = TransportInstant::from_micros(100_000);
+
+    // Malformed option: MSS (kind 2) with invalid length 0.
+    let bad_opts = [2u8, 0, 0, 0];
+
+    // 1) Passive open (syn_cookies = false) rejects malformed SYN cleanly.
+    let mut server = TcpStack::new(
+        TcpConfig {
+            src_mac: s_mac,
+            syn_cookies: false,
+            ..TcpConfig::default()
+        },
+        SynCookieKey::from_seed(*b"mal-server-00001"),
+    );
+    server.listen(443).unwrap();
+
+    let bad_syn = build_tcp_with_raw_options(
+        (c_mac, c_addr),
+        (s_mac, s_addr),
+        1000,
+        0,
+        zeroio_core::packet::TCP_FLAG_SYN,
+        &bad_opts,
+    );
+    let bad_syn_view = PacketView::parse(&bad_syn).unwrap();
+    assert!(bad_syn_view.verify_checksums());
+    server.on_rx(t0, &bad_syn_view);
+    assert_eq!(server.active_connections(), 0);
+    assert_eq!(server.malformed_option_drops(), 1);
+    let mut tx_buf = [0u8; 256];
+    let mut emitted = 0usize;
+    server.poll_tx(t0, &mut tx_buf, |_| {
+        emitted += 1;
+        true
+    });
+    assert_eq!(emitted, 0, "malformed SYN must not emit SYN-ACK");
+
+    // 2) SYN-cookie mode rejects malformed SYN AND malformed 3rd ACK.
+    let cookie_key = SynCookieKey::from_seed(*b"mal-cookie-00002");
+    let mut cookie_server = TcpStack::new(
+        TcpConfig {
+            src_mac: s_mac,
+            syn_cookies: true,
+            ..TcpConfig::default()
+        },
+        cookie_key,
+    );
+    cookie_server.listen(443).unwrap();
+
+    cookie_server.on_rx(t0, &bad_syn_view);
+    assert_eq!(cookie_server.active_connections(), 0);
+    assert_eq!(cookie_server.malformed_option_drops(), 1);
+    cookie_server.poll_tx(t0, &mut tx_buf, |_| {
+        emitted += 1;
+        true
+    });
+    assert_eq!(emitted, 0, "malformed SYN-cookie SYN must not emit SYN-ACK");
+
+    // Send a valid SYN to obtain a real cookie ISN, then reply with a malformed-option 3rd ACK.
+    let (cookie_isn, _) =
+        zeroio_core::tcp::generate_syn_cookie(cookie_key, s_addr, c_addr, 2000, 1460, t0);
+    let bad_ack = build_tcp_with_raw_options(
+        (c_mac, c_addr),
+        (s_mac, s_addr),
+        2001,
+        cookie_isn.wrapping_add(1),
+        zeroio_core::packet::TCP_FLAG_ACK,
+        &bad_opts,
+    );
+    let bad_ack_view = PacketView::parse(&bad_ack).unwrap();
+    assert!(bad_ack_view.verify_checksums());
+    cookie_server.on_rx(t0, &bad_ack_view);
+    assert_eq!(cookie_server.active_connections(), 0);
+    assert_eq!(cookie_server.malformed_option_drops(), 2);
+
+    // 3) Established connection drops malformed-option segments and counts them.
+    let mut client = TcpStack::new(
+        TcpConfig {
+            src_mac: c_mac,
+            ..TcpConfig::default()
+        },
+        SynCookieKey::from_seed(*b"mal-client-00003"),
+    );
+    let _ch = client.connect(c_addr, s_addr, s_mac, t0).unwrap();
+    let mut net = VirtualNetwork::new(client, server, WirePolicy::clean(Duration::from_millis(5)));
+    net.step_until(net.now + Duration::from_millis(30));
+    let _sh = net.server.accept().expect("valid handshake establishes");
+    let before_drops = net.server.malformed_option_drops();
+
+    let bad_est = build_tcp_with_raw_options(
+        (c_mac, c_addr),
+        (s_mac, s_addr),
+        1,
+        1,
+        zeroio_core::packet::TCP_FLAG_ACK,
+        &bad_opts,
+    );
+    let bad_est_view = PacketView::parse(&bad_est).unwrap();
+    assert!(bad_est_view.verify_checksums());
+    net.server.on_rx(net.now, &bad_est_view);
+    assert_eq!(net.server.malformed_option_drops(), before_drops + 1);
+}

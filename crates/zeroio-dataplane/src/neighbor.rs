@@ -1,5 +1,6 @@
 //! Bounded L2 neighbor MAC/VLAN cache and pure safe IPv4 ARP codec.
 
+use crate::runtime::ConfigError;
 use core::net::{IpAddr, Ipv4Addr};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -28,13 +29,28 @@ pub struct NeighborTable {
 }
 
 impl NeighborTable {
-    pub fn new(max_entries: usize) -> Self {
-        let cap = max_entries.clamp(16, 4096);
-        Self {
-            entries: HashMap::with_capacity(cap),
-            max_entries: max_entries.max(1),
-            default_gateway_mac: None,
+    /// Construct a bounded neighbor table, returning [`ConfigError::InvalidQueue`]
+    /// if `max_entries == 0`.
+    pub fn try_new(max_entries: usize) -> Result<Self, ConfigError> {
+        if max_entries == 0 {
+            return Err(ConfigError::InvalidQueue(
+                "neighbor table max_entries must be >= 1",
+            ));
         }
+        Ok(Self {
+            entries: HashMap::with_capacity(max_entries.min(4096)),
+            max_entries,
+            default_gateway_mac: None,
+        })
+    }
+
+    /// Construct a bounded neighbor table, panicking if `max_entries == 0`.
+    pub fn new(max_entries: usize) -> Self {
+        Self::try_new(max_entries).expect("invalid NeighborTable max_entries")
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.max_entries
     }
 
     pub fn set_default_gateway_mac(&mut self, mac: Option<[u8; 6]>) {
@@ -241,5 +257,7 @@ mod tests {
         assert_eq!(parsed.vlan_id, Some(10));
         assert_eq!(parsed.sender_mac, [0x02; 6]);
         assert_eq!(parsed.target_ip, Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(tbl.capacity(), 4);
+        assert!(NeighborTable::try_new(0).is_err());
     }
 }

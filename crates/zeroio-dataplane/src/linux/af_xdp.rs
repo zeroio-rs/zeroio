@@ -737,6 +737,8 @@ impl AfXdpDevice {
             if err.kind() != io::ErrorKind::Interrupted {
                 return Err(err);
             }
+        } else if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
         }
         Ok(())
     }
@@ -910,9 +912,9 @@ impl XskDevice for AfXdpDevice {
         completed
     }
 
-    fn poll_wait(&mut self, timeout: Duration) {
+    fn poll_wait(&mut self, timeout: Duration) -> io::Result<()> {
         let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        let _ = self.poll_rx(timeout_ms);
+        self.poll_rx(timeout_ms)
     }
 }
 
@@ -1000,8 +1002,10 @@ fn bind_xsk(
     if prefer_zerocopy {
         match bind(libc::XDP_ZEROCOPY) {
             Ok(()) => {}
-            Err(err) if !allow_copy_fallback => return Err(err.into()),
-            Err(_) => bind(libc::XDP_COPY)?,
+            Err(err) if allow_copy_fallback && is_zerocopy_unsupported(&err) => {
+                bind(libc::XDP_COPY)?;
+            }
+            Err(err) => return Err(err.into()),
         }
     } else {
         bind(libc::XDP_COPY)?;
@@ -1024,4 +1028,9 @@ fn try_bind_sockaddr(fd: RawFd, sa: &libc::sockaddr_xdp) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn is_zerocopy_unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(err.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EINVAL))
 }

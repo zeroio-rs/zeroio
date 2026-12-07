@@ -920,6 +920,68 @@ pub fn encode_udp_frame(
     Ok(frame_end)
 }
 
+/// Mark an ECN-capable (`ECT(0)` or `ECT(1)`) Ethernet + IPv4/IPv6 frame with
+/// Congestion Experienced (`CE = 0b11`) in place, updating the IPv4 header
+/// checksum when applicable. Returns `true` if the frame was CE-marked.
+pub fn mark_ip_ecn_ce(frame: &mut [u8]) -> bool {
+    if frame.len() < 14 {
+        return false;
+    }
+    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut l3_offset = 14usize;
+    for _ in 0..2 {
+        if ethertype == ETHERTYPE_VLAN || ethertype == ETHERTYPE_QINQ {
+            if frame.len() < l3_offset + 4 {
+                return false;
+            }
+            ethertype = u16::from_be_bytes([frame[l3_offset + 2], frame[l3_offset + 3]]);
+            l3_offset += 4;
+        } else {
+            break;
+        }
+    }
+    match ethertype {
+        ETHERTYPE_IPV4 => {
+            if frame.len() < l3_offset + 20 {
+                return false;
+            }
+            let vihl = frame[l3_offset];
+            if (vihl >> 4) != 4 {
+                return false;
+            }
+            let ihl = usize::from(vihl & 0x0F) * 4;
+            if ihl < 20 || frame.len() < l3_offset + ihl {
+                return false;
+            }
+            let ecn = frame[l3_offset + 1] & 0x03;
+            if ecn != 1 && ecn != 2 {
+                return false;
+            }
+            frame[l3_offset + 1] = (frame[l3_offset + 1] & !0x03) | 0x03;
+            frame[l3_offset + 10] = 0;
+            frame[l3_offset + 11] = 0;
+            let cksum = internet_checksum(&[&frame[l3_offset..l3_offset + ihl]]);
+            frame[l3_offset + 10..l3_offset + 12].copy_from_slice(&cksum.to_be_bytes());
+            true
+        }
+        ETHERTYPE_IPV6 => {
+            if frame.len() < l3_offset + 40 {
+                return false;
+            }
+            if (frame[l3_offset] >> 4) != 6 {
+                return false;
+            }
+            let ecn = (frame[l3_offset + 1] >> 4) & 0x03;
+            if ecn != 1 && ecn != 2 {
+                return false;
+            }
+            frame[l3_offset + 1] |= 0x30;
+            true
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

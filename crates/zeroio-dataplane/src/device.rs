@@ -61,7 +61,7 @@ pub trait XskDevice {
     fn reclaim_completions(&mut self, max: usize) -> usize;
 
     /// Wait up to `timeout` for RX readiness.
-    fn poll_wait(&mut self, timeout: Duration);
+    fn poll_wait(&mut self, timeout: Duration) -> std::io::Result<()>;
 }
 
 /// Portable in-memory 4-ring (`Fill`, `RX`, `TX`, `Completion`) XSK device backed by [`UmemSlab`].
@@ -234,7 +234,9 @@ impl XskDevice for LoopbackXskDevice {
         count
     }
 
-    fn poll_wait(&mut self, _timeout: Duration) {}
+    fn poll_wait(&mut self, _timeout: Duration) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]

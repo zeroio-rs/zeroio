@@ -8,15 +8,16 @@ use crate::cc::reference::{Bbr3Ref, CubicRef, NewRenoRef};
 use crate::cc::{CcSnapshot, CongestionController};
 use crate::edgecc::{EdgeCc, PathPrior, Tier};
 use crate::packet::{
-    AccEcnOption, PacketView, TCP_FLAG_ACK, TCP_FLAG_CWR, TCP_FLAG_ECE, TCP_FLAG_FIN, TCP_FLAG_PSH,
-    TCP_FLAG_RST, TCP_FLAG_SYN, TcpFrameSpec, TcpHeaderView, TcpOptions, encode_tcp_frame_parts,
+    AccEcnOption, FrameEncodeError, PacketView, TCP_FLAG_ACK, TCP_FLAG_CWR, TCP_FLAG_ECE,
+    TCP_FLAG_FIN, TCP_FLAG_PSH, TCP_FLAG_RST, TCP_FLAG_SYN, TcpFrameSpec, TcpHeaderView,
+    TcpOptions, encode_tcp_frame_parts,
 };
 use crate::path_table::PathSample;
 use crate::rate_sample::RateSampler;
 use crate::rtt::RttState;
-use crate::tcp::TcpState;
 use crate::tcp::buffer::{RxBuffer, TxQueue};
 use crate::tcp::seq::SeqNum;
+use crate::tcp::{ConnHandle, TcpState};
 use core::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -112,6 +113,19 @@ pub struct TcpConnSnapshot {
     pub rx_available: usize,
     pub tx_queued: usize,
     pub fin_received: bool,
+}
+
+/// Metadata describing an outbound TCP frame ready for zero-copy encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpTxMeta {
+    /// Active connection handle, or `None` for stateless replies.
+    pub conn: Option<ConnHandle>,
+    /// Timestamp when this segment or reply became queued for transmission.
+    pub enqueued_at: TransportInstant,
+    /// IP ECN codepoint (`0`=Not-ECT, `1`=ECT(1), `2`=ECT(0), `3`=CE).
+    pub ip_ecn: u8,
+    /// Whether no further frames remain queued after this one.
+    pub queue_empty: bool,
 }
 
 fn build_controller(
@@ -226,6 +240,8 @@ pub struct TcpConn {
     pub failed: bool,
     pub reorder_events: u64,
     pub delivered_segments: u64,
+    pub malformed_option_drops: u64,
+    tx_enqueued_at: Option<TransportInstant>,
     last_retx_seq: Option<SeqNum>,
     last_retx_tsecr: Option<u32>,
 }
@@ -300,12 +316,15 @@ impl TcpConn {
             failed: false,
             reorder_events: 0,
             delivered_segments: 0,
+            malformed_option_drops: 0,
+            tx_enqueued_at: Some(now),
             last_retx_seq: None,
             last_retx_tsecr: None,
         }
     }
 
     /// Construct a passive-open connection (`SynReceived`) from an inbound SYN.
+    /// Returns `None` if the SYN carries malformed TCP options.
     pub(crate) fn new_passive(
         flow: TcpFourTuple,
         peer_mac: [u8; 6],
@@ -314,8 +333,8 @@ impl TcpConn {
         now: TransportInstant,
         cfg: &TcpConfig,
         prior: Option<PathPrior>,
-    ) -> Self {
-        let syn_opts = syn.parse_options().unwrap_or_default();
+    ) -> Option<Self> {
+        let syn_opts = syn.parse_options()?;
         let local_mss = default_mss_for(flow.local.ip(), cfg.mss);
         let eff_mss = syn_opts.mss.map(|m| m.clamp(536, local_mss)).unwrap_or(536);
         let (snd_wscale, rcv_wscale) = match syn_opts.window_scale {
@@ -338,7 +357,7 @@ impl TcpConn {
             };
         let cc = build_controller(cfg.cc_kind, u64::from(eff_mss), prior);
 
-        Self {
+        Some(Self {
             state: TcpState::SynReceived,
             flow,
             src_mac: cfg.src_mac,
@@ -395,12 +414,15 @@ impl TcpConn {
             failed: false,
             reorder_events: 0,
             delivered_segments: 0,
+            malformed_option_drops: 0,
+            tx_enqueued_at: Some(now),
             last_retx_seq: None,
             last_retx_tsecr: None,
-        }
+        })
     }
 
     /// Construct an `Established` connection directly from a verified SYN cookie.
+    /// Returns `None` if the ACK carries malformed TCP options.
     pub(crate) fn new_from_cookie(
         flow: TcpFourTuple,
         peer_mac: [u8; 6],
@@ -409,8 +431,8 @@ impl TcpConn {
         now: TransportInstant,
         cfg: &TcpConfig,
         prior: Option<PathPrior>,
-    ) -> Self {
-        let ack_opts = ack_hdr.parse_options().unwrap_or_default();
+    ) -> Option<Self> {
+        let ack_opts = ack_hdr.parse_options()?;
         let local_mss = default_mss_for(flow.local.ip(), cfg.mss);
         let eff_mss = cookie_mss.min(local_mss).max(536);
         let iss = SeqNum(ack_hdr.ack.wrapping_sub(1));
@@ -419,7 +441,7 @@ impl TcpConn {
         let ts_recent = ack_opts.timestamps.map(|(v, _)| v).unwrap_or(0);
         let cc = build_controller(cfg.cc_kind, u64::from(eff_mss), prior);
 
-        Self {
+        Some(Self {
             state: TcpState::Established,
             flow,
             src_mac: cfg.src_mac,
@@ -477,9 +499,11 @@ impl TcpConn {
             failed: false,
             reorder_events: 0,
             delivered_segments: 0,
+            malformed_option_drops: 0,
+            tx_enqueued_at: None,
             last_retx_seq: None,
             last_retx_tsecr: None,
-        }
+        })
     }
 
     pub fn take_newly_established(&mut self) -> bool {
@@ -744,12 +768,46 @@ impl TcpConn {
         self.delayed_ack_at = None;
     }
 
+    fn has_pending_tx(&self) -> bool {
+        if self.state == TcpState::Closed {
+            return false;
+        }
+        self.need_rst
+            || self.need_syn
+            || self.need_syn_ack
+            || self.need_tlp_probe
+            || self.need_zwp
+            || self.ack_now
+            || self.tx.has_lost()
+            || (self.tx.unsent_bytes() > 0 && self.can_send_new_data_window())
+            || (self.close_requested && self.tx.queued_bytes() == 0 && !self.fin_sent)
+    }
+
+    fn refresh_tx_enqueued_at(&mut self, now: TransportInstant) {
+        if self.has_pending_tx() {
+            self.tx_enqueued_at.get_or_insert(now);
+        } else {
+            self.tx_enqueued_at = None;
+        }
+    }
+
     /// Process an inbound validated [`PacketView`] with decoded [`TcpHeaderView`].
     pub fn on_rx(&mut self, now: TransportInstant, view: &PacketView<'_>, th: &TcpHeaderView<'_>) {
+        self.on_rx_inner(now, view, th);
+        self.refresh_tx_enqueued_at(now);
+    }
+
+    fn on_rx_inner(
+        &mut self,
+        now: TransportInstant,
+        view: &PacketView<'_>,
+        th: &TcpHeaderView<'_>,
+    ) {
         if self.state == TcpState::Closed {
             return;
         }
         let Some(opts) = th.parse_options() else {
+            self.malformed_option_drops = self.malformed_option_drops.saturating_add(1);
             return;
         };
 
@@ -1054,6 +1112,11 @@ impl TcpConn {
 
     /// Handle active timers (SYN/Data RTO, TLP PTO, ZWP persist, delayed ACK, TIME_WAIT expiry).
     pub fn on_timer(&mut self, now: TransportInstant) {
+        self.on_timer_inner(now);
+        self.refresh_tx_enqueued_at(now);
+    }
+
+    fn on_timer_inner(&mut self, now: TransportInstant) {
         if let Some(tw) = self.time_wait_at
             && now >= tw
         {
@@ -1167,12 +1230,39 @@ impl TcpConn {
         tx_buf: &mut [u8],
         emit: &mut impl FnMut(&[u8]) -> bool,
     ) {
+        self.poll_tx_direct(
+            now,
+            None,
+            false,
+            &mut |_meta, encode| match encode(tx_buf) {
+                Ok(len) => emit(&tx_buf[..len]),
+                Err(_) => false,
+            },
+        );
+    }
+
+    /// Emit at most a bounded burst of ready segments by invoking `emit` with
+    /// frame metadata and a zero-copy encoder closure that writes directly into
+    /// a caller-supplied buffer (such as a UMEM TX frame).
+    ///
+    /// Returning `false` stops emission without committing the segment's state transition.
+    pub fn poll_tx_direct(
+        &mut self,
+        now: TransportInstant,
+        conn_handle: Option<ConnHandle>,
+        more_conns_due: bool,
+        emit: &mut impl FnMut(
+            TcpTxMeta,
+            &mut dyn FnMut(&mut [u8]) -> Result<usize, FrameEncodeError>,
+        ) -> bool,
+    ) {
         if self.state == TcpState::Closed {
             return;
         }
 
         // 1) Pending RST.
         if self.need_rst {
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let spec = TcpFrameSpec {
                 src_mac: self.src_mac,
                 dst_mac: self.peer_mac,
@@ -1191,17 +1281,24 @@ impl TcpConn {
                 options: TcpOptions::default(),
                 payload: &[],
             };
-            if let Ok(len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[])
-                && emit(&tx_buf[..len])
-            {
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn: 0,
+                queue_empty: !more_conns_due,
+            };
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+            if emit(meta, &mut encoder) {
                 self.need_rst = false;
                 self.state = TcpState::Closed;
+                self.tx_enqueued_at = None;
             }
             return;
         }
 
         // 2) Active-open SYN.
         if self.need_syn {
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let ecn = self.acc_ecn.syn_flags(self.syn_retries > 0);
             let mut flags = TCP_FLAG_SYN;
             if ecn.cwr {
@@ -1235,16 +1332,23 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            if let Ok(len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[])
-                && emit(&tx_buf[..len])
-            {
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn: 0,
+                queue_empty: !more_conns_due,
+            };
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+            if emit(meta, &mut encoder) {
                 self.need_syn = false;
+                self.tx_enqueued_at = None;
             }
             return;
         }
 
         // 3) Passive-open SYN-ACK.
         if self.need_syn_ack {
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let mut flags = TCP_FLAG_SYN | TCP_FLAG_ACK;
             let ae = match self.acc_ecn.mode {
                 EcnMode::AccEcn => {
@@ -1284,10 +1388,16 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            if let Ok(len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[])
-                && emit(&tx_buf[..len])
-            {
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn: 0,
+                queue_empty: !more_conns_due,
+            };
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+            if emit(meta, &mut encoder) {
                 self.need_syn_ack = false;
+                self.tx_enqueued_at = None;
             }
             return;
         }
@@ -1305,16 +1415,18 @@ impl TcpConn {
             let Some((p1, p2)) = self.tx.slice_for(seq, seg_len) else {
                 break;
             };
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let mut flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
             let ae = self.apply_ack_ecn_flags(&mut flags);
             let opts = self.base_options(now, true);
+            let ip_ecn = self.ecn_ip_codepoint(true);
             let spec = TcpFrameSpec {
                 src_mac: self.src_mac,
                 dst_mac: self.peer_mac,
                 vlan_id: self.vlan_id,
                 src_ip: self.flow.local.ip(),
                 dst_ip: self.flow.peer.ip(),
-                ip_ecn: self.ecn_ip_codepoint(true),
+                ip_ecn,
                 ttl: self.ttl,
                 src_port: self.flow.local.port(),
                 dst_port: self.flow.peer.port(),
@@ -1326,12 +1438,28 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, p1, p2) else {
-                break;
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn,
+                queue_empty: !more_conns_due && self.tx.unsent_bytes() == 0,
             };
-            if !emit(&tx_buf[..frame_len]) {
+            let mut encoded_len = 0usize;
+            let mut encoder = |buf: &mut [u8]| {
+                let res = encode_tcp_frame_parts(buf, &spec, p1, p2);
+                if let Ok(len) = res {
+                    encoded_len = len;
+                }
+                res
+            };
+            if !emit(meta, &mut encoder) {
                 return;
             }
+            let frame_len = if encoded_len > 0 {
+                encoded_len
+            } else {
+                66 + seg_len
+            };
             self.on_ack_emitted();
             let marker = self.sampler.delivered_marker();
             let app_lim = self.sampler.app_limited_now();
@@ -1339,7 +1467,9 @@ impl TcpConn {
             self.retransmits = self.retransmits.saturating_add(1);
             self.last_retx_seq = Some(seq);
             self.last_retx_tsecr = Some(ts_val_from(now));
-            self.next_pacing_at = Some(now + pacing_gap_for(frame_len, self.cc.pacing_rate()));
+            let next_p = now + pacing_gap_for(frame_len, self.cc.pacing_rate());
+            self.next_pacing_at = Some(next_p);
+            self.tx_enqueued_at = Some(next_p);
             if self.rto_deadline.is_none() {
                 self.rto_deadline = Some(now + self.rtt.rto());
             }
@@ -1352,16 +1482,18 @@ impl TcpConn {
                 && let Some((seq, seg_len)) = self.tx.last_unacked_segment()
                 && let Some((p1, p2)) = self.tx.slice_for(seq, seg_len)
             {
+                let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
                 let mut flags = TCP_FLAG_ACK | TCP_FLAG_PSH;
                 let ae = self.apply_ack_ecn_flags(&mut flags);
                 let opts = self.base_options(now, true);
+                let ip_ecn = self.ecn_ip_codepoint(true);
                 let spec = TcpFrameSpec {
                     src_mac: self.src_mac,
                     dst_mac: self.peer_mac,
                     vlan_id: self.vlan_id,
                     src_ip: self.flow.local.ip(),
                     dst_ip: self.flow.peer.ip(),
-                    ip_ecn: self.ecn_ip_codepoint(true),
+                    ip_ecn,
                     ttl: self.ttl,
                     src_port: self.flow.local.port(),
                     dst_port: self.flow.peer.port(),
@@ -1373,20 +1505,39 @@ impl TcpConn {
                     options: opts,
                     payload: &[],
                 };
-                if let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, p1, p2) {
-                    if !emit(&tx_buf[..frame_len]) {
-                        return;
+                let meta = TcpTxMeta {
+                    conn: conn_handle,
+                    enqueued_at,
+                    ip_ecn,
+                    queue_empty: !more_conns_due,
+                };
+                let mut encoded_len = 0usize;
+                let mut encoder = |buf: &mut [u8]| {
+                    let res = encode_tcp_frame_parts(buf, &spec, p1, p2);
+                    if let Ok(len) = res {
+                        encoded_len = len;
                     }
-                    self.on_ack_emitted();
-                    let marker = self.sampler.delivered_marker();
-                    let app_lim = self.sampler.app_limited_now();
-                    self.tx.mark_retransmitted(seq, now, marker, app_lim);
-                    self.retransmits = self.retransmits.saturating_add(1);
-                    self.last_retx_seq = Some(seq);
-                    self.last_retx_tsecr = Some(ts_val_from(now));
-                    self.next_pacing_at =
-                        Some(now + pacing_gap_for(frame_len, self.cc.pacing_rate()));
+                    res
+                };
+                if !emit(meta, &mut encoder) {
+                    self.need_tlp_probe = true;
+                    return;
                 }
+                let frame_len = if encoded_len > 0 {
+                    encoded_len
+                } else {
+                    66 + seg_len
+                };
+                self.on_ack_emitted();
+                let marker = self.sampler.delivered_marker();
+                let app_lim = self.sampler.app_limited_now();
+                self.tx.mark_retransmitted(seq, now, marker, app_lim);
+                self.retransmits = self.retransmits.saturating_add(1);
+                self.last_retx_seq = Some(seq);
+                self.last_retx_tsecr = Some(ts_val_from(now));
+                let next_p = now + pacing_gap_for(frame_len, self.cc.pacing_rate());
+                self.next_pacing_at = Some(next_p);
+                self.tx_enqueued_at = Some(next_p);
             }
         }
 
@@ -1397,19 +1548,21 @@ impl TcpConn {
                 && self.tx.unsent_bytes() > 0
                 && matches!(self.state, TcpState::Established | TcpState::CloseWait)
             {
+                let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
                 if self.tx.in_flight_bytes() == 0 {
                     let seq = self.tx.snd_nxt();
                     if let Some((p1, p2)) = self.tx.slice_for(seq, 1) {
                         let mut flags = TCP_FLAG_ACK;
                         let ae = self.apply_ack_ecn_flags(&mut flags);
                         let opts = self.base_options(now, true);
+                        let ip_ecn = self.ecn_ip_codepoint(true);
                         let spec = TcpFrameSpec {
                             src_mac: self.src_mac,
                             dst_mac: self.peer_mac,
                             vlan_id: self.vlan_id,
                             src_ip: self.flow.local.ip(),
                             dst_ip: self.flow.peer.ip(),
-                            ip_ecn: self.ecn_ip_codepoint(true),
+                            ip_ecn,
                             ttl: self.ttl,
                             src_port: self.flow.local.port(),
                             dst_port: self.flow.peer.port(),
@@ -1421,18 +1574,25 @@ impl TcpConn {
                             options: opts,
                             payload: &[],
                         };
-                        if let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, p1, p2) {
-                            if !emit(&tx_buf[..frame_len]) {
-                                return;
-                            }
-                            self.on_ack_emitted();
-                            let rel_seq = self.tx.rel_nxt();
-                            let rec = self.sampler.note_sent(rel_seq, 1, now, false, None);
-                            self.tx.mark_new_sent(1, rec);
-                            self.bytes_tx = self.bytes_tx.saturating_add(1);
-                            if self.rto_deadline.is_none() {
-                                self.rto_deadline = Some(now + self.rtt.rto());
-                            }
+                        let meta = TcpTxMeta {
+                            conn: conn_handle,
+                            enqueued_at,
+                            ip_ecn,
+                            queue_empty: !more_conns_due,
+                        };
+                        let mut encoder =
+                            |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, p1, p2);
+                        if !emit(meta, &mut encoder) {
+                            self.need_zwp = true;
+                            return;
+                        }
+                        self.on_ack_emitted();
+                        let rel_seq = self.tx.rel_nxt();
+                        let rec = self.sampler.note_sent(rel_seq, 1, now, false, None);
+                        self.tx.mark_new_sent(1, rec);
+                        self.bytes_tx = self.bytes_tx.saturating_add(1);
+                        if self.rto_deadline.is_none() {
+                            self.rto_deadline = Some(now + self.rtt.rto());
                         }
                     }
                 } else {
@@ -1457,12 +1617,18 @@ impl TcpConn {
                         options: opts,
                         payload: &[],
                     };
-                    if let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[]) {
-                        if !emit(&tx_buf[..frame_len]) {
-                            return;
-                        }
-                        self.on_ack_emitted();
+                    let meta = TcpTxMeta {
+                        conn: conn_handle,
+                        enqueued_at,
+                        ip_ecn: 0,
+                        queue_empty: !more_conns_due,
+                    };
+                    let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+                    if !emit(meta, &mut encoder) {
+                        self.need_zwp = true;
+                        return;
                     }
+                    self.on_ack_emitted();
                 }
             }
         }
@@ -1494,6 +1660,8 @@ impl TcpConn {
             let Some((p1, p2)) = self.tx.slice_for(seq, seg_len) else {
                 break;
             };
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
+            let more_segments = unsent > seg_len && usable > seg_len as u64;
             if unsent == seg_len {
                 self.sampler.mark_app_limited();
             }
@@ -1503,13 +1671,14 @@ impl TcpConn {
             }
             let ae = self.apply_ack_ecn_flags(&mut flags);
             let opts = self.base_options(now, true);
+            let ip_ecn = self.ecn_ip_codepoint(true);
             let spec = TcpFrameSpec {
                 src_mac: self.src_mac,
                 dst_mac: self.peer_mac,
                 vlan_id: self.vlan_id,
                 src_ip: self.flow.local.ip(),
                 dst_ip: self.flow.peer.ip(),
-                ip_ecn: self.ecn_ip_codepoint(true),
+                ip_ecn,
                 ttl: self.ttl,
                 src_port: self.flow.local.port(),
                 dst_port: self.flow.peer.port(),
@@ -1521,12 +1690,28 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, p1, p2) else {
-                break;
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn,
+                queue_empty: !more_conns_due && !more_segments,
             };
-            if !emit(&tx_buf[..frame_len]) {
+            let mut encoded_len = 0usize;
+            let mut encoder = |buf: &mut [u8]| {
+                let res = encode_tcp_frame_parts(buf, &spec, p1, p2);
+                if let Ok(len) = res {
+                    encoded_len = len;
+                }
+                res
+            };
+            if !emit(meta, &mut encoder) {
                 return;
             }
+            let frame_len = if encoded_len > 0 {
+                encoded_len
+            } else {
+                66 + seg_len
+            };
             self.on_ack_emitted();
             let rel_seq = self.tx.rel_nxt();
             let rec = self
@@ -1537,7 +1722,9 @@ impl TcpConn {
             let new_in_flight = self.tx.in_flight_bytes();
             self.cc
                 .on_sent(now, seg_len as u64, new_in_flight, rec.is_app_limited);
-            self.next_pacing_at = Some(now + pacing_gap_for(frame_len, self.cc.pacing_rate()));
+            let next_p = now + pacing_gap_for(frame_len, self.cc.pacing_rate());
+            self.next_pacing_at = Some(next_p);
+            self.tx_enqueued_at = Some(next_p);
             if self.rto_deadline.is_none() {
                 self.rto_deadline = Some(now + self.rtt.rto());
             }
@@ -1547,6 +1734,7 @@ impl TcpConn {
 
         // 6) Graceful FIN when send queue is completely drained.
         if self.close_requested && self.tx.queued_bytes() == 0 && !self.fin_sent {
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let fin_seq = self.fin_seq.unwrap_or_else(|| self.tx.snd_nxt());
             let mut flags = TCP_FLAG_FIN | TCP_FLAG_ACK;
             let ae = self.apply_ack_ecn_flags(&mut flags);
@@ -1569,9 +1757,14 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            if let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[])
-                && emit(&tx_buf[..frame_len])
-            {
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn: 0,
+                queue_empty: !more_conns_due,
+            };
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+            if emit(meta, &mut encoder) {
                 self.on_ack_emitted();
                 self.fin_sent = true;
                 self.fin_seq = Some(fin_seq);
@@ -1583,12 +1776,14 @@ impl TcpConn {
                 if self.rto_deadline.is_none() {
                     self.rto_deadline = Some(now + self.rtt.rto());
                 }
+                self.tx_enqueued_at = None;
             }
             return;
         }
 
         // 7) Standalone ACK if needed.
         if self.ack_now {
+            let enqueued_at = *self.tx_enqueued_at.get_or_insert(now);
             let mut flags = TCP_FLAG_ACK;
             let ae = self.apply_ack_ecn_flags(&mut flags);
             let opts = self.base_options(now, true);
@@ -1614,11 +1809,20 @@ impl TcpConn {
                 options: opts,
                 payload: &[],
             };
-            if let Ok(frame_len) = encode_tcp_frame_parts(tx_buf, &spec, &[], &[])
-                && emit(&tx_buf[..frame_len])
-            {
+            let meta = TcpTxMeta {
+                conn: conn_handle,
+                enqueued_at,
+                ip_ecn: 0,
+                queue_empty: !more_conns_due,
+            };
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame_parts(buf, &spec, &[], &[]);
+            if emit(meta, &mut encoder) {
                 self.on_ack_emitted();
             }
+        }
+
+        if !self.has_pending_tx() {
+            self.tx_enqueued_at = None;
         }
     }
 }

@@ -17,7 +17,7 @@ pub use neighbor::{
     parse_arp_ipv4,
 };
 pub use reactor::{PollOutcome, QueueConfig, QueueReactor, QueueStats};
-pub use runtime::{ConfigError, DataplaneHandle, DataplaneManager, WorkerPlan};
+pub use runtime::{ConfigError, DataplaneHandle, DataplaneManager, WorkerPinFailure, WorkerPlan};
 pub use umem::{DEFAULT_FRAME_HEADROOM, UmemConfig, UmemFrameToken, UmemSlab};
 pub use zeroio_core::{PacketView, TransportInstant};
 pub use zeroio_xdp_common::{XDP_DEFAULT_FRAME_SIZE, XdpCounters, XdpInterfaceMode};

@@ -5,11 +5,11 @@
 use crate::TransportInstant;
 use crate::edgecc::PathPrior;
 use crate::packet::{
-    IP_PROTO_TCP, PacketView, TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN, TcpFrameSpec, TcpOptions,
-    encode_tcp_frame,
+    FrameEncodeError, IP_PROTO_TCP, PacketView, TCP_FLAG_ACK, TCP_FLAG_RST, TCP_FLAG_SYN,
+    TcpFrameSpec, TcpOptions, encode_tcp_frame,
 };
 use crate::path_table::{DEFAULT_CAPACITY, DEFAULT_TTL, PathKey, PathTable};
-use crate::tcp::conn::{TcpConfig, TcpConn, TcpConnSnapshot, TcpFourTuple};
+use crate::tcp::conn::{TcpConfig, TcpConn, TcpConnSnapshot, TcpFourTuple, TcpTxMeta};
 use crate::tcp::cookie::{SynCookieKey, generate_syn_cookie, verify_syn_cookie};
 use crate::tcp::seq::SeqNum;
 use crate::tcp::{ConnHandle, ConnSlab, TcpState};
@@ -45,6 +45,7 @@ struct StatelessReply {
     window: u16,
     mss: Option<u16>,
     ttl: u8,
+    enqueued_at: TransportInstant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +214,7 @@ pub struct TcpStack {
     isn_counter: u32,
     accepted_queue: VecDeque<ConnHandle>,
     stateless_replies: VecDeque<StatelessReply>,
+    malformed_option_drops: u64,
 }
 
 impl TcpStack {
@@ -230,8 +232,14 @@ impl TcpStack {
             isn_counter: 0x1020_3040,
             accepted_queue: VecDeque::with_capacity(32),
             stateless_replies: VecDeque::with_capacity(32),
+            malformed_option_drops: 0,
             config,
         }
+    }
+
+    /// Count of inbound TCP segments dropped because their TCP options were malformed.
+    pub fn malformed_option_drops(&self) -> u64 {
+        self.malformed_option_drops
     }
 
     pub fn config(&self) -> &TcpConfig {
@@ -432,7 +440,11 @@ impl TcpStack {
         if let Some(&handle) = self.by_flow.get(&flow) {
             if let Some(conn) = self.slab.get_mut(handle) {
                 let was_passive_syn = conn.state == TcpState::SynReceived;
+                let before_malformed = conn.malformed_option_drops;
                 conn.on_rx(now, view, &th);
+                self.malformed_option_drops = self
+                    .malformed_option_drops
+                    .saturating_add(conn.malformed_option_drops.saturating_sub(before_malformed));
                 if was_passive_syn && conn.take_newly_established() {
                     self.accepted_queue.push_back(handle);
                 }
@@ -457,11 +469,11 @@ impl TcpStack {
         let listening = self.listeners.contains(&view.dst_port);
         if listening && (th.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN {
             if self.config.syn_cookies {
-                let peer_mss = th
-                    .parse_options()
-                    .and_then(|o| o.mss)
-                    .unwrap_or(1460)
-                    .min(self.config.mss);
+                let Some(syn_opts) = th.parse_options() else {
+                    self.malformed_option_drops = self.malformed_option_drops.saturating_add(1);
+                    return;
+                };
+                let peer_mss = syn_opts.mss.unwrap_or(1460).min(self.config.mss);
                 let (cookie_isn, _tier_mss) = generate_syn_cookie(
                     self.cookie_key,
                     flow.local,
@@ -482,6 +494,7 @@ impl TcpStack {
                     window: self.config.rx_buf_size.min(usize::from(u16::MAX)) as u16,
                     mss: Some(peer_mss),
                     ttl: self.config.ttl,
+                    enqueued_at: now,
                 });
                 return;
             }
@@ -490,8 +503,12 @@ impl TcpStack {
             }
             let iss = self.next_isn(&flow, now);
             let prior = self.lookup_prior(flow.local.ip(), flow.peer.ip(), now);
-            let conn =
-                TcpConn::new_passive(flow, view.src_mac(), iss, &th, now, &self.config, prior);
+            let Some(conn) =
+                TcpConn::new_passive(flow, view.src_mac(), iss, &th, now, &self.config, prior)
+            else {
+                self.malformed_option_drops = self.malformed_option_drops.saturating_add(1);
+                return;
+            };
             if let Some(handle) = self.slab.try_insert(conn) {
                 self.by_flow.insert(flow, handle);
                 self.schedule_conn(handle);
@@ -509,7 +526,7 @@ impl TcpStack {
             && self.slab.len() < self.config.max_connections
         {
             let prior = self.lookup_prior(flow.local.ip(), flow.peer.ip(), now);
-            let mut conn = TcpConn::new_from_cookie(
+            let Some(mut conn) = TcpConn::new_from_cookie(
                 flow,
                 view.src_mac(),
                 &th,
@@ -517,7 +534,10 @@ impl TcpStack {
                 now,
                 &self.config,
                 prior,
-            );
+            ) else {
+                self.malformed_option_drops = self.malformed_option_drops.saturating_add(1);
+                return;
+            };
             conn.on_rx(now, view, &th);
             let _ = conn.take_newly_established();
             if let Some(handle) = self.slab.try_insert(conn) {
@@ -525,6 +545,12 @@ impl TcpStack {
                 self.accepted_queue.push_back(handle);
                 self.schedule_conn(handle);
             }
+            return;
+        }
+
+        // Reject malformed TCP options before generating any stateless RST.
+        if th.parse_options().is_none() {
+            self.malformed_option_drops = self.malformed_option_drops.saturating_add(1);
             return;
         }
 
@@ -547,6 +573,7 @@ impl TcpStack {
             window: 0,
             mss: None,
             ttl: self.config.ttl,
+            enqueued_at: now,
         });
     }
 
@@ -581,6 +608,23 @@ impl TcpStack {
         tx_buf: &mut [u8],
         mut emit: impl FnMut(&[u8]) -> bool,
     ) {
+        self.poll_tx_direct(now, |_meta, encode| match encode(tx_buf) {
+            Ok(len) => emit(&tx_buf[..len]),
+            Err(_) => false,
+        });
+    }
+
+    /// Poll all ready outbound frames by invoking `emit` with per-frame metadata
+    /// and a zero-copy encoder closure that writes directly into caller-owned
+    /// TX buffers (e.g. UMEM frames).
+    pub fn poll_tx_direct(
+        &mut self,
+        now: TransportInstant,
+        mut emit: impl FnMut(
+            TcpTxMeta,
+            &mut dyn FnMut(&mut [u8]) -> Result<usize, FrameEncodeError>,
+        ) -> bool,
+    ) {
         while let Some(reply) = self.stateless_replies.front().copied() {
             let opts = TcpOptions {
                 mss: reply.mss,
@@ -604,11 +648,15 @@ impl TcpStack {
                 options: opts,
                 payload: &[],
             };
-            let Ok(len) = encode_tcp_frame(tx_buf, &spec) else {
-                self.stateless_replies.pop_front();
-                continue;
+            let meta = TcpTxMeta {
+                conn: None,
+                enqueued_at: reply.enqueued_at,
+                ip_ecn: 0,
+                queue_empty: self.stateless_replies.len() <= 1
+                    && self.schedule.peek_deadline().is_none_or(|d| d > now),
             };
-            if !emit(&tx_buf[..len]) {
+            let mut encoder = |buf: &mut [u8]| encode_tcp_frame(buf, &spec);
+            if !emit(meta, &mut encoder) {
                 return;
             }
             self.stateless_replies.pop_front();
@@ -623,9 +671,10 @@ impl TcpStack {
         let len = self.due_scratch.len();
         for i in 0..len {
             let handle = self.due_scratch[i];
+            let more_conns_due = i + 1 < len;
             if !stopped && let Some(conn) = self.slab.get_mut(handle) {
-                conn.poll_tx(now, tx_buf, &mut |wire| {
-                    if emit(wire) {
+                conn.poll_tx_direct(now, Some(handle), more_conns_due, &mut |meta, encode| {
+                    if emit(meta, encode) {
                         true
                     } else {
                         stopped = true;

@@ -3,7 +3,7 @@
 use crate::XdpAttachMode;
 use crate::linux::DataplaneError;
 use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, PerCpuArray, XskMap, lpm_trie};
-use aya::programs::{Xdp, XdpMode, xdp::XdpLinkId};
+use aya::programs::{ProgramError, Xdp, XdpError, XdpMode, xdp::XdpLinkId};
 use aya::{Ebpf, Pod};
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -155,7 +155,7 @@ impl XdpController {
                     link_id,
                     mode: XdpMode::Driver,
                 }),
-                Err(_) => {
+                Err(err) if is_xdp_driver_unsupported(&err) => {
                     let link_id = prog.attach(interface, XdpMode::Skb)?;
                     Ok(XdpAttachment {
                         interface: interface.to_string(),
@@ -163,6 +163,7 @@ impl XdpController {
                         mode: XdpMode::Skb,
                     })
                 }
+                Err(err) => Err(err.into()),
             },
         }
     }
@@ -326,4 +327,18 @@ impl XdpController {
         }
         Ok(total)
     }
+}
+
+fn is_xdp_driver_unsupported(err: &ProgramError) -> bool {
+    let errno = match err {
+        ProgramError::SyscallError(sys) => {
+            if sys.io_error.kind() == std::io::ErrorKind::Unsupported {
+                return true;
+            }
+            sys.io_error.raw_os_error()
+        }
+        ProgramError::XdpError(XdpError::NetlinkError(nl)) => nl.raw_os_error(),
+        _ => None,
+    };
+    matches!(errno, Some(libc::EOPNOTSUPP))
 }

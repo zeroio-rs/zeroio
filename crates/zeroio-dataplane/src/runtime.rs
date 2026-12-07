@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-/// Validation error produced by [`InterfaceConfig::validate`].
+/// Validation error produced by [`InterfaceConfig::validate`] and [`crate::QueueConfig::validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
     EmptyInterfaceName,
     InvalidFrameSize,
     EmptyQueueList,
     InvalidUmem(&'static str),
+    InvalidQueue(&'static str),
 }
 
 impl fmt::Display for ConfigError {
@@ -25,6 +26,7 @@ impl fmt::Display for ConfigError {
             }
             Self::EmptyQueueList => f.write_str("at least one NIC queue id must be configured"),
             Self::InvalidUmem(msg) => write!(f, "invalid UMEM configuration: {msg}"),
+            Self::InvalidQueue(msg) => write!(f, "invalid queue configuration: {msg}"),
         }
     }
 }
@@ -82,10 +84,19 @@ impl InterfaceConfig {
     }
 }
 
+/// CPU affinity pinning failure recorded while starting a worker thread.
+#[derive(Debug)]
+pub struct WorkerPinFailure {
+    pub queue_id: u32,
+    pub cpu: usize,
+    pub error: std::io::Error,
+}
+
 /// Cooperative handle controlling spawned thread-per-core workers.
 pub struct DataplaneHandle {
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
+    pin_failures: Vec<WorkerPinFailure>,
 }
 
 impl DataplaneHandle {
@@ -107,6 +118,11 @@ impl DataplaneHandle {
     /// Number of spawned worker threads.
     pub fn worker_count(&self) -> usize {
         self.workers.len()
+    }
+
+    /// CPU affinity pinning failures encountered during worker startup.
+    pub fn pin_failures(&self) -> &[WorkerPinFailure] {
+        &self.pin_failures
     }
 
     /// Request stop and join all worker threads.
@@ -156,6 +172,9 @@ impl DataplaneManager {
     }
 
     /// Spawn one OS thread per queue plan, pinning CPUs on Linux when configured.
+    ///
+    /// Any CPU affinity error is recorded on the returned [`DataplaneHandle::pin_failures`]
+    /// rather than silently discarded.
     pub fn spawn_workers<F>(&self, worker_fn: F) -> std::io::Result<DataplaneHandle>
     where
         F: Fn(WorkerPlan, UmemConfig, Arc<AtomicBool>) + Send + Sync + 'static,
@@ -163,6 +182,10 @@ impl DataplaneManager {
         let stop = Arc::new(AtomicBool::new(false));
         let shared_fn = Arc::new(worker_fn);
         let mut workers = Vec::with_capacity(self.plans.len());
+        #[cfg(target_os = "linux")]
+        let mut pin_failures = Vec::new();
+        #[cfg(not(target_os = "linux"))]
+        let pin_failures = Vec::new();
 
         for plan in &self.plans {
             let thread_plan = plan.clone();
@@ -170,17 +193,36 @@ impl DataplaneManager {
             let stop_flag = Arc::clone(&stop);
             let run = Arc::clone(&shared_fn);
             let name = format!("zeroio-{}-q{}", thread_plan.interface, thread_plan.queue_id);
+            #[cfg(target_os = "linux")]
+            let (pin_tx, pin_rx) = std::sync::mpsc::sync_channel::<Option<WorkerPinFailure>>(1);
             let handle = thread::Builder::new().name(name).spawn(move || {
                 #[cfg(target_os = "linux")]
-                if let Some(cpu) = thread_plan.cpu {
-                    let _ = crate::linux::pin_current_thread_to_cpu(cpu);
+                {
+                    let failure = thread_plan.cpu.and_then(|cpu| {
+                        crate::linux::pin_current_thread_to_cpu(cpu)
+                            .err()
+                            .map(|error| WorkerPinFailure {
+                                queue_id: thread_plan.queue_id,
+                                cpu,
+                                error,
+                            })
+                    });
+                    let _ = pin_tx.send(failure);
                 }
                 run(thread_plan, umem, stop_flag);
             })?;
+            #[cfg(target_os = "linux")]
+            if let Ok(Some(failure)) = pin_rx.recv() {
+                pin_failures.push(failure);
+            }
             workers.push(handle);
         }
 
-        Ok(DataplaneHandle { stop, workers })
+        Ok(DataplaneHandle {
+            stop,
+            workers,
+            pin_failures,
+        })
     }
 }
 

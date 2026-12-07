@@ -7,7 +7,7 @@ pub mod cookie;
 pub mod seq;
 pub mod stack;
 
-pub use conn::{CcKind, TcpConfig, TcpConn, TcpConnSnapshot, TcpFourTuple};
+pub use conn::{CcKind, TcpConfig, TcpConn, TcpConnSnapshot, TcpFourTuple, TcpTxMeta};
 pub use cookie::{COOKIE_MSS_TABLE, SynCookieKey, generate_syn_cookie, verify_syn_cookie};
 pub use seq::SeqNum;
 pub use stack::{TcpError, TcpStack};
