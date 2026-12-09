@@ -126,6 +126,11 @@ impl XdpController {
         mode: XdpAttachMode,
     ) -> Result<XdpAttachment, DataplaneError> {
         self.load_program()?;
+        // aya 0.16 resolves interfaces through `AsRef<CStr>`; convert once and
+        // borrow the CString for every attempt in this call.
+        let interface_c = std::ffi::CString::new(interface)
+            .map_err(|_| DataplaneError::InvalidConfig("interface name contains NUL"))?;
+        let interface_c = interface_c.as_c_str();
         let prog: &mut Xdp = self
             .bpf
             .program_mut(&self.program_name)
@@ -134,7 +139,7 @@ impl XdpController {
 
         match mode {
             XdpAttachMode::Native => {
-                let link_id = prog.attach(interface, XdpMode::Driver)?;
+                let link_id = prog.attach(interface_c, XdpMode::Driver)?;
                 Ok(XdpAttachment {
                     interface: interface.to_string(),
                     link_id,
@@ -142,21 +147,21 @@ impl XdpController {
                 })
             }
             XdpAttachMode::Generic => {
-                let link_id = prog.attach(interface, XdpMode::Skb)?;
+                let link_id = prog.attach(interface_c, XdpMode::Skb)?;
                 Ok(XdpAttachment {
                     interface: interface.to_string(),
                     link_id,
                     mode: XdpMode::Skb,
                 })
             }
-            XdpAttachMode::Auto => match prog.attach(interface, XdpMode::Driver) {
+            XdpAttachMode::Auto => match prog.attach(interface_c, XdpMode::Driver) {
                 Ok(link_id) => Ok(XdpAttachment {
                     interface: interface.to_string(),
                     link_id,
                     mode: XdpMode::Driver,
                 }),
                 Err(err) if is_xdp_driver_unsupported(&err) => {
-                    let link_id = prog.attach(interface, XdpMode::Skb)?;
+                    let link_id = prog.attach(interface_c, XdpMode::Skb)?;
                     Ok(XdpAttachment {
                         interface: interface.to_string(),
                         link_id,
@@ -175,7 +180,7 @@ impl XdpController {
             .map_mut("ZEROIO_CONFIG")
             .ok_or(DataplaneError::InvalidConfig("missing ZEROIO_CONFIG map"))?;
         let mut arr = Array::<_, PodRuntimeConfig>::try_from(map)?;
-        arr.set(0, PodRuntimeConfig(config), 0)?;
+        arr.set(0, &PodRuntimeConfig(config), 0)?;
         Ok(())
     }
 
@@ -192,7 +197,7 @@ impl XdpController {
             .ok_or(DataplaneError::InvalidConfig("missing ZEROIO_ACL_V4 map"))?;
         let mut trie = LpmTrie::<_, PodIpV4, PodAclRule>::try_from(map)?;
         let key = lpm_trie::Key::new(prefix_len, PodIpV4(ip));
-        trie.insert(&key, PodAclRule(rule), 0)?;
+        trie.insert(&key, &PodAclRule(rule), 0)?;
         Ok(())
     }
 
@@ -221,7 +226,7 @@ impl XdpController {
             .ok_or(DataplaneError::InvalidConfig("missing ZEROIO_ACL_V6 map"))?;
         let mut trie = LpmTrie::<_, PodIpV6, PodAclRule>::try_from(map)?;
         let key = lpm_trie::Key::new(prefix_len, PodIpV6(ip));
-        trie.insert(&key, PodAclRule(rule), 0)?;
+        trie.insert(&key, &PodAclRule(rule), 0)?;
         Ok(())
     }
 
@@ -236,7 +241,7 @@ impl XdpController {
             .map_mut("ZEROIO_PORTS")
             .ok_or(DataplaneError::InvalidConfig("missing ZEROIO_PORTS map"))?;
         let mut table = BpfHashMap::<_, PodPortKey, PodPortRule>::try_from(map)?;
-        table.insert(PodPortKey(key), PodPortRule(rule), 0)?;
+        table.insert(&PodPortKey(key), &PodPortRule(rule), 0)?;
         Ok(())
     }
 
@@ -262,7 +267,7 @@ impl XdpController {
             .map_mut("ZEROIO_SPLICE")
             .ok_or(DataplaneError::InvalidConfig("missing ZEROIO_SPLICE map"))?;
         let mut table = BpfHashMap::<_, PodFlowKey, PodSpliceTarget>::try_from(map)?;
-        table.insert(PodFlowKey(key), PodSpliceTarget(target), 0)?;
+        table.insert(&PodFlowKey(key), &PodSpliceTarget(target), 0)?;
         Ok(())
     }
 

@@ -14,7 +14,7 @@ zeroio-core = { version = "0.1.0", path = "../zeroio-core" }
 zeroio-xdp-common = { version = "0.1.0", path = "../zeroio-xdp-common" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-aya = "0.14"
+aya = "0.16"
 libc = "0.2"
 
 [package.metadata.docs.rs]

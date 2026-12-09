@@ -7,7 +7,7 @@ publish = false
 description = "XDP eBPF dataplane program for Zeroio (ACL, per-IP rate limiting, L4 forwarding, AF_XDP redirect)."
 
 [dependencies]
-aya-ebpf = "0.2.1"
+aya-ebpf = "0.3.0"
 zeroio-xdp-common = { path = "../zeroio-xdp-common", default-features = false }
 
 [[bin]]
